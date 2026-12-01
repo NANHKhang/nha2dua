@@ -660,7 +660,17 @@ function CartView({ cart, totalCartCount, totalCartPrice, onUpdateQty, onRemove,
 /* ============================================================================
    5. TRANG THANH TOÁN (CHỈ THANH TOÁN KHI NHẬN HÀNG - COD)
 ============================================================================ */
-function CheckoutView({ currentUser, cart, totalCartPrice, onOrderSuccess, onRequireLogin }) {
+
+
+
+
+function CheckoutView({
+  currentUser,
+  cart,
+  totalCartPrice,
+  onOrderSuccess,
+  onRequireLogin
+}) {
   const [form, setForm] = useState({
     receiver_name: currentUser?.full_name || '',
     receiver_phone: currentUser?.phone || '',
@@ -669,16 +679,208 @@ function CheckoutView({ currentUser, cart, totalCartPrice, onOrderSuccess, onReq
     payment_method: 'cod'
   });
 
+  const [shippingInfo, setShippingInfo] = useState(null);
+  const [loadingShipping, setLoadingShipping] = useState(false);
+  const [calculatedAddress, setCalculatedAddress] = useState('');
+
+  const [suggestions, setSuggestions] = useState([]);
+  const [showSuggestions, setShowSuggestions] = useState(false);
+  const [loadingSuggestions, setLoadingSuggestions] = useState(false);
+
+  // Tọa độ của địa chỉ khách hàng đã chọn
+  const [selectedLocation, setSelectedLocation] = useState(null);
+
+  // Tìm kiếm địa chỉ bằng Photon - dữ liệu OpenStreetMap
+  useEffect(() => {
+    const keyword = form.shipping_address.trim();
+
+    if (keyword.length < 3) {
+      setSuggestions([]);
+      setShowSuggestions(false);
+      setLoadingSuggestions(false);
+      return;
+    }
+
+    const controller = new AbortController();
+
+    const timer = setTimeout(async () => {
+      try {
+        setLoadingSuggestions(true);
+
+        const url = new URL('https://photon.komoot.io/api/');
+        url.searchParams.set('q', keyword);
+        url.searchParams.set('limit', '8');
+        url.searchParams.set('lang', 'en');
+        url.searchParams.set('lat', '10.8231');
+        url.searchParams.set('lon', '106.6297');
+        url.searchParams.set('zoom', '10');
+
+        const response = await fetch(url.toString(), {
+          signal: controller.signal
+        });
+
+        if (!response.ok) {
+          throw new Error('Không thể tìm kiếm địa chỉ!');
+        }
+
+        const result = await response.json();
+
+        const data = (result.features || [])
+          .filter((item) => {
+            const p = item.properties || {};
+            return (
+              p.countrycode === 'VN' ||
+              (p.country || '').toLowerCase().includes('vietnam') ||
+              (p.country || '').toLowerCase().includes('việt nam')
+            );
+          })
+          .map((item) => {
+            const p = item.properties || {};
+
+            const parts = [
+              p.housenumber,
+              p.name,
+              p.street,
+              p.district,
+              p.city,
+              p.state,
+              p.country
+            ];
+
+            const address = [...new Set(
+              parts.filter((part) => part && String(part).trim())
+            )].join(', ');
+
+            return {
+              address,
+              lat: Number(item.geometry.coordinates[1]),
+              lon: Number(item.geometry.coordinates[0])
+            };
+          })
+          .filter((item) =>
+            item.address &&
+            Number.isFinite(item.lat) &&
+            Number.isFinite(item.lon)
+          );
+
+        setSuggestions(data);
+        setShowSuggestions(true);
+      } catch (err) {
+        if (err.name !== 'AbortError') {
+          console.log('Lỗi gợi ý địa chỉ:', err);
+          setSuggestions([]);
+          setShowSuggestions(false);
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoadingSuggestions(false);
+        }
+      }
+    }, 500);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [form.shipping_address]);
+
+  // Chọn địa chỉ gợi ý và lưu tọa độ
+  const handleSelectAddress = (item) => {
+    setForm((prev) => ({
+      ...prev,
+      shipping_address: item.address
+    }));
+
+    setSelectedLocation({
+      lat: item.lat,
+      lon: item.lon
+    });
+
+    setSuggestions([]);
+    setShowSuggestions(false);
+    setShippingInfo(null);
+    setCalculatedAddress('');
+  };
+
+  // Tính phí giao hàng
+  const handleCalculateShipping = async () => {
+    if (!form.shipping_address.trim()) {
+      alert('Vui lòng nhập địa chỉ giao hàng!');
+      return;
+    }
+
+    if (!selectedLocation) {
+      alert('Vui lòng chọn một địa chỉ trong danh sách gợi ý trước khi tính phí!');
+      return;
+    }
+
+    try {
+      setLoadingShipping(true);
+      setShippingInfo(null);
+      setCalculatedAddress('');
+
+      const res = await API.post('/api/orders/shipping-fee', {
+        shipping_address: form.shipping_address,
+        shipping_lat: selectedLocation.lat,
+        shipping_lon: selectedLocation.lon
+      });
+
+      if (res.data?.success) {
+        setShippingInfo({
+          distance: res.data.distance,
+          shipping_fee: res.data.shipping_fee
+        });
+
+        setCalculatedAddress(form.shipping_address.trim());
+        alert('Tính phí vận chuyển thành công!');
+      } else {
+        alert(res.data?.message || 'Không thể tính phí vận chuyển!');
+      }
+    } catch (err) {
+      alert(err.response?.data?.message || err.message);
+    } finally {
+      setLoadingShipping(false);
+    }
+  };
+
+  // Đặt hàng
   const handleSubmit = async (e) => {
     e.preventDefault();
+
     if (!currentUser) {
       alert('Vui lòng đăng nhập tài khoản trước khi đặt hàng!');
       return onRequireLogin();
     }
+
+    if (!selectedLocation) {
+      alert('Vui lòng chọn địa chỉ giao hàng từ danh sách gợi ý!');
+      return;
+    }
+
+    if (!shippingInfo || calculatedAddress !== form.shipping_address.trim()) {
+      alert('Vui lòng tính phí vận chuyển trước khi đặt hàng!');
+      return;
+    }
+
     try {
-      const res = await API.post('/api/orders', { user_id: currentUser.id, ...form, items: cart });
+      const res = await API.post('/api/orders', {
+        user_id: currentUser.id,
+        ...form,
+        shipping_address: form.shipping_address.trim(),
+        shipping_lat: selectedLocation.lat,
+        shipping_lon: selectedLocation.lon,
+        items: cart
+      });
+
       if (res.data?.success) {
-        alert(`Đặt hàng thành công! Mã đơn hàng: ${res.data.order_code}`);
+        alert(
+          `Đặt hàng thành công!\n` +
+          `Mã đơn hàng: ${res.data.order_code}\n` +
+          `Tiền sản phẩm: ${Number(res.data.subtotal).toLocaleString('vi-VN')}đ\n` +
+          `Phí vận chuyển: ${Number(res.data.shipping_fee).toLocaleString('vi-VN')}đ\n` +
+          `Tổng thanh toán: ${Number(res.data.total_amount).toLocaleString('vi-VN')}đ`
+        );
+
         onOrderSuccess();
       }
     } catch (err) {
@@ -686,53 +888,419 @@ function CheckoutView({ currentUser, cart, totalCartPrice, onOrderSuccess, onReq
     }
   };
 
+  const totalPayment =
+    totalCartPrice +
+    (shippingInfo ? Number(shippingInfo.shipping_fee) : 0);
+
   return (
     <div className="container" style={{ marginTop: '2rem' }}>
-      <h1 style={{ fontSize: '1.6rem', fontWeight: '800', marginBottom: '1.5rem' }}>Thanh toán</h1>
-      <form onSubmit={handleSubmit} style={{ display: 'grid', gridTemplateColumns: '1.6fr 1fr', gap: '1.5rem', alignItems: 'start' }}>
+      <h1 style={{
+        fontSize: '1.6rem',
+        fontWeight: '800',
+        marginBottom: '1.5rem'
+      }}>
+        Thanh toán
+      </h1>
+
+      <form
+        onSubmit={handleSubmit}
+        style={{
+          display: 'grid',
+          gridTemplateColumns: '1.6fr 1fr',
+          gap: '1.5rem',
+          alignItems: 'start'
+        }}
+      >
         <div>
           <div className="card">
-            <h3 style={{ fontSize: '1.05rem', fontWeight: '700', marginBottom: '1.25rem' }}>Thông tin nhận hàng</h3>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-              <div className="form-group"><label className="form-label">Họ tên người nhận *</label><input required placeholder="Nhập họ tên" value={form.receiver_name} onChange={(e) => setForm({ ...form, receiver_name: e.target.value })} className="form-control" /></div>
-              <div className="form-group"><label className="form-label">Số điện thoại *</label><input required placeholder="Nhập số điện thoại" value={form.receiver_phone} onChange={(e) => setForm({ ...form, receiver_phone: e.target.value })} className="form-control" /></div>
-              <div className="form-group"><label className="form-label">Địa chỉ giao hàng *</label><input required placeholder="Số nhà, đường, phường/xã, quận/huyện, tỉnh/thành" value={form.shipping_address} onChange={(e) => setForm({ ...form, shipping_address: e.target.value })} className="form-control" /></div>
-              <div className="form-group"><label className="form-label">Ghi chú</label><input placeholder="Ví dụ: Gọi trước khi giao" value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} className="form-control" /></div>
+            <h3 style={{
+              fontSize: '1.05rem',
+              fontWeight: '700',
+              marginBottom: '1.25rem'
+            }}>
+              Thông tin nhận hàng
+            </h3>
+
+            <div style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '1rem'
+            }}>
+              <div className="form-group">
+                <label className="form-label">Họ tên người nhận *</label>
+                <input
+                  required
+                  placeholder="Nhập họ tên"
+                  value={form.receiver_name}
+                  onChange={(e) => setForm({
+                    ...form,
+                    receiver_name: e.target.value
+                  })}
+                  className="form-control"
+                />
+              </div>
+
+              <div className="form-group">
+                <label className="form-label">Số điện thoại *</label>
+                <input
+                  required
+                  placeholder="Nhập số điện thoại"
+                  value={form.receiver_phone}
+                  onChange={(e) => setForm({
+                    ...form,
+                    receiver_phone: e.target.value
+                  })}
+                  className="form-control"
+                />
+              </div>
+
+              {/* ĐỊA CHỈ GIAO HÀNG */}
+              <div className="form-group">
+                <label className="form-label">Địa chỉ giao hàng *</label>
+
+                <div style={{ position: 'relative' }}>
+                  <input
+                    required
+                    placeholder="Nhập số nhà, tên đường, phường, quận..."
+                    value={form.shipping_address}
+                    autoComplete="off"
+                    onFocus={() => {
+                      if (suggestions.length > 0) {
+                        setShowSuggestions(true);
+                      }
+                    }}
+                    onChange={(e) => {
+                      setForm({
+                        ...form,
+                        shipping_address: e.target.value
+                      });
+
+                      // Nhập lại địa chỉ thì phải chọn lại tọa độ
+                      setSelectedLocation(null);
+                      setShippingInfo(null);
+                      setCalculatedAddress('');
+                    }}
+                    className="form-control"
+                  />
+
+                  {loadingSuggestions && (
+                    <div style={{
+                      padding: '0.5rem',
+                      color: '#64748b',
+                      fontSize: '0.82rem'
+                    }}>
+                      Đang tìm địa chỉ...
+                    </div>
+                  )}
+
+                  {showSuggestions && (
+                    <div style={{
+                      position: 'absolute',
+                      top: '100%',
+                      left: 0,
+                      right: 0,
+                      zIndex: 100,
+                      background: '#fff',
+                      border: '1px solid #cbd5e1',
+                      borderRadius: '8px',
+                      marginTop: '4px',
+                      maxHeight: '250px',
+                      overflowY: 'auto',
+                      boxShadow: '0 4px 12px rgba(0,0,0,0.12)'
+                    }}>
+                      {!loadingSuggestions && suggestions.length === 0 && (
+                        <div style={{
+                          padding: '0.8rem',
+                          color: '#64748b',
+                          fontSize: '0.85rem'
+                        }}>
+                          Không tìm thấy địa chỉ phù hợp.
+                        </div>
+                      )}
+
+                      {suggestions.map((item, index) => (
+                        <div
+                          key={index}
+                          onClick={() => handleSelectAddress(item)}
+                          style={{
+                            padding: '0.85rem',
+                            cursor: 'pointer',
+                            borderBottom: '1px solid #f1f5f9',
+                            fontSize: '0.9rem',
+                            color: '#334155'
+                          }}
+                          onMouseEnter={(e) => {
+                            e.currentTarget.style.background = '#eff6ff';
+                          }}
+                          onMouseLeave={(e) => {
+                            e.currentTarget.style.background = '#fff';
+                          }}
+                        >
+                          <span style={{ marginRight: '0.5rem' }}>
+                            &#128205;
+                          </span>
+                          {item.address}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div style={{
+                  fontSize: '0.8rem',
+                  color: '#64748b',
+                  marginTop: '0.4rem'
+                }}>
+                  Nhập ít nhất 3 ký tự và chọn địa chỉ trong danh sách gợi ý.
+                </div>
+
+                {selectedLocation && (
+                  <div style={{
+                    fontSize: '0.8rem',
+                    color: '#15803d',
+                    marginTop: '0.4rem'
+                  }}>
+                    Đã chọn vị trí giao hàng.
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleCalculateShipping}
+                  disabled={loadingShipping}
+                  className="btn btn-outline"
+                  style={{ marginTop: '0.75rem' }}
+                >
+                  {loadingShipping
+                    ? 'Đang tính phí...'
+                    : 'Tính phí vận chuyển'}
+                </button>
+
+                {shippingInfo && (
+                  <div style={{
+                    marginTop: '0.75rem',
+                    padding: '1rem',
+                    background: '#eff6ff',
+                    borderRadius: '8px',
+                    color: '#1e40af'
+                  }}>
+                    <div>
+                      Khoảng cách: <strong>{shippingInfo.distance} km</strong>
+                    </div>
+                    <div style={{ marginTop: '0.4rem' }}>
+                      Phí vận chuyển:{' '}
+                      <strong>
+                        {Number(shippingInfo.shipping_fee).toLocaleString('vi-VN')}đ
+                      </strong>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="form-group">
+                <label className="form-label">Ghi chú</label>
+                <input
+                  placeholder="Ví dụ: Gọi trước khi giao"
+                  value={form.note}
+                  onChange={(e) => setForm({
+                    ...form,
+                    note: e.target.value
+                  })}
+                  className="form-control"
+                />
+              </div>
             </div>
           </div>
 
+          {/* PHƯƠNG THỨC THANH TOÁN */}
           <div className="card">
-            <h3 style={{ fontSize: '1.05rem', fontWeight: '700', marginBottom: '1rem' }}>Phương thức thanh toán</h3>
-            <label style={{ display: 'flex', alignItems: 'flex-start', gap: '0.75rem', padding: '1rem', border: '1px solid #bfdbfe', background: '#eff6ff', borderRadius: '8px', cursor: 'pointer' }}>
-              <input type="radio" name="pay" checked readOnly style={{ marginTop: '0.25rem' }} />
-              <div>
-                <div style={{ fontWeight: '700', fontSize: '0.92rem' }}>Thanh toán khi nhận hàng (COD)</div>
-                <div style={{ fontSize: '0.82rem', color: '#475569' }}>Bạn trả tiền mặt khi nhận được hàng.</div>
-              </div>
-            </label>
+            <h3 style={{
+              fontSize: '1.05rem',
+              fontWeight: '700',
+              marginBottom: '1rem'
+            }}>
+              Phương thức thanh toán
+            </h3>
+
+            <div style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '0.75rem'
+            }}>
+              <label style={{
+                display: 'flex',
+                gap: '0.75rem',
+                padding: '1rem',
+                border: '1px solid #bfdbfe',
+                borderRadius: '8px',
+                cursor: 'pointer'
+              }}>
+                <input
+                  type="radio"
+                  name="payment_method"
+                  checked={form.payment_method === 'cod'}
+                  onChange={() => setForm({
+                    ...form,
+                    payment_method: 'cod'
+                  })}
+                />
+                <div>
+                  <strong>Thanh toán khi nhận hàng (COD)</strong>
+                  <div style={{ fontSize: '0.82rem', color: '#64748b' }}>
+                    Trả tiền khi nhận được hàng.
+                  </div>
+                </div>
+              </label>
+
+              <label style={{
+                display: 'flex',
+                gap: '0.75rem',
+                padding: '1rem',
+                border: '1px solid #bfdbfe',
+                borderRadius: '8px',
+                cursor: 'pointer'
+              }}>
+                <input
+                  type="radio"
+                  name="payment_method"
+                  checked={form.payment_method === 'bank_transfer'}
+                  onChange={() => setForm({
+                    ...form,
+                    payment_method: 'bank_transfer'
+                  })}
+                />
+                <div>
+                  <strong>Chuyển khoản ngân hàng</strong>
+                  <div style={{ fontSize: '0.82rem', color: '#64748b' }}>
+                    Chuyển khoản qua ngân hàng Techcombank.
+                  </div>
+                </div>
+              </label>
+            </div>
           </div>
         </div>
 
+        {/* TÓM TẮT ĐƠN HÀNG */}
         <div className="card">
-          <h3 style={{ fontSize: '1.05rem', fontWeight: '700', marginBottom: '1.25rem' }}>Đơn hàng của bạn</h3>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', marginBottom: '1rem' }}>
+          <h3 style={{
+            fontSize: '1.05rem',
+            fontWeight: '700',
+            marginBottom: '1.25rem'
+          }}>
+            Đơn hàng của bạn
+          </h3>
+
+          <div style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '0.75rem',
+            marginBottom: '1rem'
+          }}>
             {cart.map((it) => (
-              <div key={it.id} style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.9rem' }}>
-                <span style={{ color: '#334155' }}>{it.name} &times; {it.quantity}</span>
-                <strong>{(Number(it.price) * it.quantity).toLocaleString('vi-VN')} ₫</strong>
+              <div
+                key={it.id}
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  fontSize: '0.9rem'
+                }}
+              >
+                <span style={{ color: '#334155' }}>
+                  {it.name} × {it.quantity}
+                </span>
+                <strong>
+                  {(Number(it.price) * it.quantity).toLocaleString('vi-VN')}đ
+                </strong>
               </div>
             ))}
           </div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px solid #e2e8f0', paddingTop: '1rem', marginBottom: '1.5rem', fontWeight: '800', fontSize: '1.1rem' }}>
-            <span>Tổng cộng</span>
-            <span style={{ color: '#1d4ed8' }}>{totalCartPrice.toLocaleString('vi-VN')} ₫</span>
+
+          <div style={{
+            borderTop: '1px solid #e2e8f0',
+            paddingTop: '1rem',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '0.75rem',
+            marginBottom: '1.5rem'
+          }}>
+            <div style={{
+              display: 'flex',
+              justifyContent: 'space-between'
+            }}>
+              <span>Tiền sản phẩm</span>
+              <strong>{totalCartPrice.toLocaleString('vi-VN')}đ</strong>
+            </div>
+
+            <div style={{
+              display: 'flex',
+              justifyContent: 'space-between'
+            }}>
+              <span>Phí vận chuyển</span>
+              <strong>
+                {shippingInfo
+                  ? Number(shippingInfo.shipping_fee).toLocaleString('vi-VN') + 'đ'
+                  : 'Chưa tính'}
+              </strong>
+            </div>
+
+            {shippingInfo && (
+              <div style={{
+                fontSize: '0.82rem',
+                color: '#64748b'
+              }}>
+                Khoảng cách: {shippingInfo.distance} km
+              </div>
+            )}
+
+            <div style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              borderTop: '1px solid #e2e8f0',
+              paddingTop: '1rem',
+              fontWeight: '800',
+              fontSize: '1.1rem'
+            }}>
+              <span>Tổng thanh toán</span>
+              <span style={{ color: '#1d4ed8' }}>
+                {totalPayment.toLocaleString('vi-VN')}đ
+              </span>
+            </div>
           </div>
-          <button type="submit" className="btn btn-primary" style={{ width: '100%', padding: '0.75rem' }}>Đặt hàng</button>
+
+          <button
+            type="submit"
+            disabled={
+              !shippingInfo ||
+              calculatedAddress !== form.shipping_address.trim()
+            }
+            className="btn btn-primary"
+            style={{
+              width: '100%',
+              padding: '0.75rem',
+              opacity: !shippingInfo ? 0.6 : 1
+            }}
+          >
+            Đặt hàng
+          </button>
+
+          {!shippingInfo && (
+            <p style={{
+              fontSize: '0.8rem',
+              color: '#64748b',
+              marginTop: '0.75rem',
+              textAlign: 'center'
+            }}>
+              Vui lòng chọn địa chỉ và tính phí vận chuyển trước khi đặt hàng.
+            </p>
+          )}
         </div>
       </form>
     </div>
   );
 }
+
+
+
 
 function AuthView({ onLoginSuccess }) {
   const [loginForm, setLoginForm] = useState({ email: '', password: '' });
@@ -784,15 +1352,19 @@ function AuthView({ onLoginSuccess }) {
 /* ============================================================================
    7. ĐƠN HÀNG CỦA TÔI (CHỈ HIỂN THỊ ĐÚNG ĐƠN CỦA USER ĐANG ĐĂNG NHẬP)
 ============================================================================ */
+
 function MyOrdersView({ currentUser, onRequireLogin }) {
   const [orders, setOrders] = useState([]);
   const [filterStatus, setFilterStatus] = useState('all');
 
   useEffect(() => {
     if (!currentUser) return;
+
     API.get(`/api/orders?user_id=${currentUser.id}`).then((res) => {
       if (res.data?.success && Array.isArray(res.data.data)) {
-        const myOrders = res.data.data.filter((o) => Number(o.user_id) === Number(currentUser.id));
+        const myOrders = res.data.data.filter(
+          (o) => Number(o.user_id) === Number(currentUser.id)
+        );
         setOrders(myOrders);
       }
     });
@@ -801,8 +1373,12 @@ function MyOrdersView({ currentUser, onRequireLogin }) {
   if (!currentUser) {
     return (
       <div className="container" style={{ marginTop: '3rem', textAlign: 'center' }}>
-        <p style={{ marginBottom: '1rem' }}>Vui lòng đăng nhập để xem lịch sử đơn hàng.</p>
-        <button onClick={onRequireLogin} className="btn btn-primary">Đăng nhập ngay</button>
+        <p style={{ marginBottom: '1rem' }}>
+          Vui lòng đăng nhập để xem lịch sử đơn hàng.
+        </p>
+        <button onClick={onRequireLogin} className="btn btn-primary">
+          Đăng nhập ngay
+        </button>
       </div>
     );
   }
@@ -824,58 +1400,168 @@ function MyOrdersView({ currentUser, onRequireLogin }) {
     cancelled: { text: 'Đã hủy', cls: 'badge-danger' }
   };
 
-  const filtered = filterStatus === 'all' ? orders : orders.filter((o) => o.status === filterStatus);
+  const filtered =
+    filterStatus === 'all'
+      ? orders
+      : orders.filter((o) => o.status === filterStatus);
 
   return (
     <div className="container" style={{ marginTop: '2rem', maxWidth: '960px' }}>
-      <h1 style={{ fontSize: '1.6rem', fontWeight: '800', marginBottom: '1.25rem' }}>Đơn hàng của tôi</h1>
+      <h1 style={{ fontSize: '1.6rem', fontWeight: '800', marginBottom: '1.25rem' }}>
+        Đơn hàng của tôi
+      </h1>
+
       <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', marginBottom: '1.5rem' }}>
         {tabs.map((t) => (
-          <button key={t.id} onClick={() => setFilterStatus(t.id)} className={`btn btn-sm ${filterStatus === t.id ? 'btn-primary' : 'btn-outline'}`}>
+          <button
+            key={t.id}
+            onClick={() => setFilterStatus(t.id)}
+            className={`btn btn-sm ${filterStatus === t.id ? 'btn-primary' : 'btn-outline'}`}
+          >
             {t.label}
           </button>
         ))}
       </div>
 
       {filtered.length === 0 ? (
-        <div className="card" style={{ textAlign: 'center', color: '#64748b', padding: '3rem' }}>Không có đơn hàng nào ở trạng thái này.</div>
+        <div className="card" style={{ textAlign: 'center', color: '#64748b', padding: '3rem' }}>
+          Không có đơn hàng nào ở trạng thái này.
+        </div>
       ) : (
         filtered.map((o) => {
-          const st = statusLabels[o.status] || { text: o.status, cls: 'badge-gray' };
+          const st = statusLabels[o.status] || {
+            text: o.status,
+            cls: 'badge-gray'
+          };
+
           return (
             <div key={o.id} className="card">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid #f1f5f9', paddingBottom: '0.85rem', marginBottom: '1rem' }}>
+
+              {/* Thông tin mã đơn hàng và trạng thái */}
+              <div style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                borderBottom: '1px solid #f1f5f9',
+                paddingBottom: '0.85rem',
+                marginBottom: '1rem'
+              }}>
                 <div>
                   <strong style={{ fontSize: '1rem' }}>{o.order_code}</strong>
-                  <div style={{ fontSize: '0.8rem', color: '#64748b' }}>Đặt ngày {new Date(o.created_at).toLocaleDateString('vi-VN')}</div>
+                  <div style={{ fontSize: '0.8rem', color: '#64748b' }}>
+                    Đặt ngày {new Date(o.created_at).toLocaleDateString('vi-VN')}
+                  </div>
                 </div>
+
                 <div style={{ display: 'flex', gap: '0.5rem' }}>
-                  <span className={`badge ${st.cls}`}>{st.text}</span>
-                  <span className={`badge ${o.payment_status === 'paid' ? 'badge-info' : 'badge-gray'}`}>{o.payment_status === 'paid' ? 'Đã thanh toán' : 'Chưa thanh toán'}</span>
+                  <span className={`badge ${st.cls}`}>
+                    {st.text}
+                  </span>
+
+                  <span className={`badge ${o.payment_status === 'paid' ? 'badge-info' : 'badge-gray'}`}>
+                    {o.payment_status === 'paid' ? 'Đã thanh toán' : 'Chưa thanh toán'}
+                  </span>
                 </div>
               </div>
 
+              {/* Thông tin chuyển khoản ngân hàng */}
+              {o.payment_method === 'bank_transfer' && o.payment_status !== 'paid' && (
+                <div style={{
+                  padding: '1rem',
+                  marginBottom: '1rem',
+                  background: '#eff6ff',
+                  border: '1px solid #bfdbfe',
+                  borderRadius: '8px'
+                }}>
+                  <strong>Thông tin chuyển khoản Techcombank</strong>
+
+                  <p style={{ marginTop: '0.5rem' }}>
+                    Số tài khoản: <strong>1907 2044 3610 10</strong>
+                  </p>
+
+                  <p>
+                    Chủ tài khoản: <strong>TRUONG MINH KHANG</strong>
+                  </p>
+
+                  <p>
+                    Số tiền: <strong>{Number(o.total_amount).toLocaleString('vi-VN')} ₫</strong>
+                  </p>
+
+                  <p>
+                    Nội dung chuyển khoản: <strong>{o.order_code}</strong>
+                  </p>
+
+                  <p style={{
+                    color: '#1d4ed8',
+                    fontSize: '0.85rem',
+                    marginTop: '0.5rem'
+                  }}>
+                    Vui lòng chuyển khoản đúng số tiền và ghi chính xác mã đơn hàng để cửa hàng xác nhận thanh toán.
+                  </p>
+                </div>
+              )}
+
+              {/* Danh sách sản phẩm trong đơn hàng */}
               {(o.items || []).map((it) => (
-                <div key={it.id} style={{ display: 'flex', justifyContent: 'space-between', padding: '0.5rem 0', borderBottom: '1px solid #f8fafc' }}>
+                <div
+                  key={it.id}
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    padding: '0.5rem 0',
+                    borderBottom: '1px solid #f8fafc'
+                  }}
+                >
                   <div>
-                    <div style={{ fontWeight: '600', fontSize: '0.92rem' }}>{it.product_name}</div>
-                    <div style={{ fontSize: '0.82rem', color: '#64748b' }}>Số lượng: {it.quantity}</div>
+                    <div style={{ fontWeight: '600', fontSize: '0.92rem' }}>
+                      {it.product_name}
+                    </div>
+
+                    <div style={{ fontSize: '0.82rem', color: '#64748b' }}>
+                      Số lượng: {it.quantity}
+                    </div>
                   </div>
-                  <div style={{ fontWeight: '600' }}>{(Number(it.unit_price) * it.quantity).toLocaleString('vi-VN')} ₫</div>
+
+                  <div style={{ fontWeight: '600' }}>
+                    {(Number(it.unit_price) * it.quantity).toLocaleString('vi-VN')} ₫
+                  </div>
                 </div>
               ))}
 
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', marginTop: '1rem', paddingTop: '0.75rem', borderTop: '1px solid #e2e8f0', fontSize: '0.85rem', color: '#475569' }}>
+              {/* Thông tin người nhận và tổng tiền */}
+              <div style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'flex-end',
+                marginTop: '1rem',
+                paddingTop: '0.75rem',
+                borderTop: '1px solid #e2e8f0',
+                fontSize: '0.85rem',
+                color: '#475569'
+              }}>
                 <div>
-                  <div>Người nhận: <strong>{o.receiver_name}</strong> &bull; {o.receiver_phone}</div>
+                  <div>
+                    Người nhận: <strong>{o.receiver_name}</strong> &bull; {o.receiver_phone}
+                  </div>
+
                   <div>Địa chỉ: {o.shipping_address}</div>
+
                   {o.note && <div>Ghi chú: {o.note}</div>}
                 </div>
+
                 <div style={{ textAlign: 'right' }}>
                   <div style={{ fontSize: '0.8rem' }}>Tổng tiền</div>
-                  <div style={{ fontSize: '1.15rem', fontWeight: '800', color: '#1d4ed8' }}>{Number(o.total_amount).toLocaleString('vi-VN')} ₫</div>
+
+                  <div style={{
+                    fontSize: '1.15rem',
+                    fontWeight: '800',
+                    color: '#1d4ed8'
+                  }}>
+                    {Number(o.total_amount).toLocaleString('vi-VN')} ₫
+                  </div>
                 </div>
               </div>
+
             </div>
           );
         })
@@ -883,6 +1569,7 @@ function MyOrdersView({ currentUser, onRequireLogin }) {
     </div>
   );
 }
+
 
 function ProfileView({ currentUser, onUpdateUser, onGoOrders, onLogout }) {
   const [fullName, setFullName] = useState(currentUser?.full_name || '');

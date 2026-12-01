@@ -3,77 +3,49 @@ const express = require('express');
 const router = express.Router();
 
 // API gợi ý địa chỉ giao hàng
+// API gợi ý địa chỉ giao hàng bằng Geoapify
 router.get('/address-suggestions', async (req, res) => {
   const keyword = req.query.q;
 
   if (!keyword || keyword.trim().length < 3) {
-    return res.json({
-      success: true,
-      data: []
-    });
+    return res.json({ success: true, data: [] });
   }
 
   try {
-    const url = new URL('https://photon.komoot.io/api/');
+    const apiKey = process.env.GEOAPIFY_API_KEY;
 
-    url.searchParams.append('q', keyword.trim());
-    url.searchParams.append('limit', '6');
-    url.searchParams.append('lang', 'en');
-    url.searchParams.append('lat', '10.8231');
-    url.searchParams.append('lon', '106.6297');
-    url.searchParams.append('zoom', '10');
-
-    let response;
-
-    try {
-      response = await fetch(url, {
-        headers: {
-          'User-Agent': 'Nha2Dua/1.0 (contact: khangtruong0211@gmail.com)'
-        },
-        signal: AbortSignal.timeout(15000)
-      });
-    } catch (fetchError) {
-      console.log('PHOTON FETCH ERROR:', fetchError);
-      throw new Error('Render không kết nối được Photon: ' + fetchError.message);
+    if (!apiKey) {
+      throw new Error('Chưa cấu hình GEOAPIFY_API_KEY trên server!');
     }
 
+    const url = new URL('https://api.geoapify.com/v1/geocode/autocomplete');
+
+    url.searchParams.append('text', keyword.trim());
+    url.searchParams.append('format', 'json');
+    url.searchParams.append('limit', '6');
+    url.searchParams.append('filter', 'countrycode:vn');
+    url.searchParams.append('bias', 'proximity:106.6297,10.8231');
+    url.searchParams.append('lang', 'vi');
+    url.searchParams.append('apiKey', apiKey);
+
+    const response = await fetch(url);
+
     if (!response.ok) {
-      throw new Error('Không thể kết nối dịch vụ tìm kiếm địa chỉ!');
+      throw new Error('Geoapify không thể tìm địa chỉ. Mã lỗi: ' + response.status);
     }
 
     const result = await response.json();
 
-    const suggestions = result.features
-      .filter(item => {
-        const p = item.properties;
-        const country = (p.country || '').toLowerCase();
-
-        return p.countrycode === 'VN' ||
-               country.includes('vietnam') ||
-               country.includes('việt nam');
-      })
-      .map(item => {
-        const p = item.properties;
-
-        const parts = [
-          p.name,
-          p.street,
-          p.district,
-          p.city,
-          p.state,
-          p.country
-        ];
-
-        const address = [...new Set(
-          parts.filter(part => part && part.trim())
-        )].join(', ');
-
-        return {
-          address: address,
-          lat: item.geometry.coordinates[1],
-          lon: item.geometry.coordinates[0]
-        };
-      });
+    const suggestions = (result.results || [])
+      .filter(item =>
+        Number.isFinite(Number(item.lat)) &&
+        Number.isFinite(Number(item.lon))
+      )
+      .map(item => ({
+        address: item.formatted,
+        lat: Number(item.lat),
+        lon: Number(item.lon)
+      }));
 
     res.json({
       success: true,
@@ -81,7 +53,7 @@ router.get('/address-suggestions', async (req, res) => {
     });
 
   } catch (error) {
-    console.log('Lỗi tìm địa chỉ:', error);
+    console.log('GEOAPIFY SUGGESTION ERROR:', error);
 
     res.status(500).json({
       success: false,
@@ -102,86 +74,54 @@ const SHOP_LOCATION = {
   lon: 106.6786
 };
 
-// Đổi YOUR_EMAIL thành email liên hệ thật của bạn
-const USER_AGENT = 'Nha2Dua/1.0 (contact: khangtruong0211@gmail.com)';
-
-// Lưu kết quả tìm tọa độ để không gọi API nhiều lần
+// Lưu kết quả tìm tọa độ
 const locationCache = new Map();
 
-// Xếp hàng các yêu cầu, cách nhau ít nhất 1,1 giây
-let nominatimQueue = Promise.resolve();
-let lastNominatimRequest = 0;
-
+// Tìm tọa độ địa chỉ bằng Geoapify
 async function searchLocation(address) {
   const cleanAddress = address.trim().toLowerCase();
 
-  // Nếu đã tìm địa chỉ này thì lấy từ cache
   if (locationCache.has(cleanAddress)) {
     return locationCache.get(cleanAddress);
   }
 
-  const request = async () => {
-    const waitTime = 1100 - (Date.now() - lastNominatimRequest);
+  const apiKey = process.env.GEOAPIFY_API_KEY;
 
-    if (waitTime > 0) {
-      await new Promise(resolve => setTimeout(resolve, waitTime));
-    }
+  if (!apiKey) {
+    throw new Error('Chưa cấu hình GEOAPIFY_API_KEY!');
+  }
 
-    lastNominatimRequest = Date.now();
+  const url = new URL('https://api.geoapify.com/v1/geocode/search');
 
-    const url = new URL('https://nominatim.openstreetmap.org/search');
+  url.searchParams.append('text', address);
+  url.searchParams.append('format', 'json');
+  url.searchParams.append('limit', '1');
+  url.searchParams.append('filter', 'countrycode:vn');
+  url.searchParams.append('lang', 'vi');
+  url.searchParams.append('apiKey', apiKey);
 
-    url.searchParams.append('q', address);
-    url.searchParams.append('format', 'jsonv2');
-    url.searchParams.append('limit', '1');
-    url.searchParams.append('countrycodes', 'vn');
-    url.searchParams.append('accept-language', 'vi,en');
+  const response = await fetch(url);
 
-    const response = await fetch(url, {
-      headers: {
-        'User-Agent': USER_AGENT
-      }
-    });
+  if (!response.ok) {
+    throw new Error('Geoapify tìm địa chỉ thất bại. Mã lỗi: ' + response.status);
+  }
 
-    if (!response.ok) {
-      throw new Error(
-        'OpenStreetMap đang bận hoặc từ chối yêu cầu. Vui lòng thử lại sau.'
-      );
-    }
+  const data = await response.json();
 
-    const data = await response.json();
+  if (!data.results || data.results.length === 0) {
+    throw new Error('Không tìm thấy địa chỉ. Vui lòng nhập cụ thể hơn!');
+  }
 
-    console.log('========== OPENSTREETMAP ==========');
-    console.log('Địa chỉ tìm kiếm:', address);
-    console.log('HTTP Status:', response.status);
-    console.log('Kết quả trả về:', JSON.stringify(data));
-    console.log('===================================');
-
-    if (!data || data.length === 0) {
-      throw new Error(
-        'Không tìm thấy địa chỉ. Vui lòng nhập địa chỉ cụ thể hơn!'
-      );
-    }
-
-    const result = {
-      lat: Number(data[0].lat),
-      lon: Number(data[0].lon)
-    };
-
-    if (!Number.isFinite(result.lat) || !Number.isFinite(result.lon)) {
-      throw new Error('Không lấy được tọa độ địa chỉ!');
-    }
-
-    // Lưu tọa độ vào cache
-    locationCache.set(cleanAddress, result);
-
-    return result;
+  const result = {
+    lat: Number(data.results[0].lat),
+    lon: Number(data.results[0].lon)
   };
 
-  const result = nominatimQueue.then(request, request);
+  if (!Number.isFinite(result.lat) || !Number.isFinite(result.lon)) {
+    throw new Error('Tọa độ địa chỉ không hợp lệ!');
+  }
 
-  // Đảm bảo hàng đợi vẫn hoạt động nếu một yêu cầu bị lỗi
-  nominatimQueue = result.catch(() => {});
+  locationCache.set(cleanAddress, result);
 
   return result;
 }
@@ -227,23 +167,41 @@ function tinhPhiGiaoHang(khoangCach) {
 }
 
 // Hàm tính phí dùng chung cho xem trước và tạo đơn
-async function tinhThongTinGiaoHang(shippingAddress) {
-  // Chỉ tìm tọa độ địa chỉ khách hàng
-  const customerLocation = await searchLocation(shippingAddress);
 
-  // Tọa độ cửa hàng đã khai báo sẵn
+async function tinhThongTinGiaoHang(shippingAddress, shippingLat, shippingLon) {
+  if (
+    shippingLat === undefined ||
+    shippingLon === undefined ||
+    !Number.isFinite(Number(shippingLat)) ||
+    !Number.isFinite(Number(shippingLon))
+  ) {
+    throw new Error('Vui lòng chọn địa chỉ giao hàng từ danh sách gợi ý!');
+  }
+
+  const lat = Number(shippingLat);
+  const lon = Number(shippingLon);
+
+  if (
+    lat < -90 || lat > 90 ||
+    lon < -180 || lon > 180
+  ) {
+    throw new Error('Tọa độ địa chỉ không hợp lệ!');
+  }
+
   const distance = tinhKhoangCach(
     SHOP_LOCATION.lat,
     SHOP_LOCATION.lon,
-    customerLocation.lat,
-    customerLocation.lon
+    lat,
+    lon
   );
 
   const shippingFee = tinhPhiGiaoHang(distance);
 
   return {
     distance: Number(distance.toFixed(2)),
-    shipping_fee: shippingFee
+    shipping_fee: shippingFee,
+    lat: lat,
+    lon: lon
   };
 }
 
@@ -335,7 +293,7 @@ router.get('/:id/items', async (req, res) => {
 // ========================================
 
 router.post('/shipping-fee', async (req, res) => {
-  const { shipping_address } = req.body;
+  const { shipping_address, shipping_lat, shipping_lon } = req.body;
 
   if (!shipping_address || !shipping_address.trim()) {
     return res.status(400).json({
@@ -346,13 +304,17 @@ router.post('/shipping-fee', async (req, res) => {
 
   try {
     const shippingInfo = await tinhThongTinGiaoHang(
-      shipping_address
+      shipping_address,
+      shipping_lat,
+      shipping_lon
     );
 
     res.json({
       success: true,
       distance: shippingInfo.distance,
-      shipping_fee: shippingInfo.shipping_fee
+      shipping_fee: shippingInfo.shipping_fee,
+      lat: shippingInfo.lat,
+      lon: shippingInfo.lon
     });
 
   } catch (error) {
@@ -373,6 +335,8 @@ router.post('/', async (req, res) => {
     receiver_name,
     receiver_phone,
     shipping_address,
+    shipping_lat,
+    shipping_lon,
     note,
     payment_method,
     items
@@ -398,6 +362,14 @@ router.post('/', async (req, res) => {
     });
   }
 
+  // KIỂM TRA TỌA ĐỘ ĐỊA CHỈ
+  if (shipping_lat === undefined || shipping_lon === undefined) {
+    return res.status(400).json({
+      success: false,
+      message: 'Vui lòng chọn địa chỉ giao hàng từ danh sách gợi ý!'
+    });
+  }
+
   const method = payment_method || 'cod';
 
   if (method !== 'cod' && method !== 'bank_transfer') {
@@ -417,7 +389,9 @@ router.post('/', async (req, res) => {
 
     // Backend tự tìm tọa độ và tính phí giao hàng
     const shippingInfo = await tinhThongTinGiaoHang(
-      shipping_address
+      shipping_address,
+      shipping_lat,
+      shipping_lon
     );
 
     const shippingFee = shippingInfo.shipping_fee;
