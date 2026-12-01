@@ -23,7 +23,19 @@ router.get('/address-suggestions', async (req, res) => {
     url.searchParams.append('lon', '106.6297');
     url.searchParams.append('zoom', '10');
 
-    const response = await fetch(url);
+    let response;
+
+    try {
+      response = await fetch(url, {
+        headers: {
+          'User-Agent': 'Nha2Dua/1.0 (contact: khangtruong0211@gmail.com)'
+        },
+        signal: AbortSignal.timeout(15000)
+      });
+    } catch (fetchError) {
+      console.log('PHOTON FETCH ERROR:', fetchError);
+      throw new Error('Render không kết nối được Photon: ' + fetchError.message);
+    }
 
     if (!response.ok) {
       throw new Error('Không thể kết nối dịch vụ tìm kiếm địa chỉ!');
