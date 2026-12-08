@@ -664,6 +664,7 @@ function CartView({ cart, totalCartCount, totalCartPrice, onUpdateQty, onRemove,
 
 
 
+
 function CheckoutView({
   currentUser,
   cart,
@@ -687,17 +688,26 @@ function CheckoutView({
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [loadingSuggestions, setLoadingSuggestions] = useState(false);
 
-  // Tọa độ của địa chỉ khách hàng đã chọn
   const [selectedLocation, setSelectedLocation] = useState(null);
+  const [selectedAddressText, setSelectedAddressText] = useState('');
 
-  // Tìm kiếm địa chỉ bằng Photon - dữ liệu OpenStreetMap
+  // ========================================
+  // 1. TÌM KIẾM ĐỊA CHỈ BẰNG GEOAPIFY
+  // ========================================
+
   useEffect(() => {
     const keyword = form.shipping_address.trim();
 
+    // Không tìm kiếm nếu địa chỉ quá ngắn
     if (keyword.length < 3) {
       setSuggestions([]);
       setShowSuggestions(false);
       setLoadingSuggestions(false);
+      return;
+    }
+
+    // Nếu địa chỉ đã được chọn từ danh sách thì không tìm lại
+    if (selectedLocation && selectedAddressText === keyword) {
       return;
     }
 
@@ -707,67 +717,23 @@ function CheckoutView({
       try {
         setLoadingSuggestions(true);
 
-        const url = new URL('https://photon.komoot.io/api/');
-        url.searchParams.set('q', keyword);
-        url.searchParams.set('limit', '8');
-        url.searchParams.set('lang', 'en');
-        url.searchParams.set('lat', '10.8231');
-        url.searchParams.set('lon', '106.6297');
-        url.searchParams.set('zoom', '10');
+        const res = await API.get(
+          `/api/orders/address-suggestions?q=${encodeURIComponent(keyword)}`,
+          {
+            signal: controller.signal
+          }
+        );
 
-        const response = await fetch(url.toString(), {
-          signal: controller.signal
-        });
-
-        if (!response.ok) {
-          throw new Error('Không thể tìm kiếm địa chỉ!');
+        if (res.data?.success) {
+          setSuggestions(res.data.data || []);
+          setShowSuggestions(true);
+        } else {
+          setSuggestions([]);
+          setShowSuggestions(false);
         }
-
-        const result = await response.json();
-
-        const data = (result.features || [])
-          .filter((item) => {
-            const p = item.properties || {};
-            return (
-              p.countrycode === 'VN' ||
-              (p.country || '').toLowerCase().includes('vietnam') ||
-              (p.country || '').toLowerCase().includes('việt nam')
-            );
-          })
-          .map((item) => {
-            const p = item.properties || {};
-
-            const parts = [
-              p.housenumber,
-              p.name,
-              p.street,
-              p.district,
-              p.city,
-              p.state,
-              p.country
-            ];
-
-            const address = [...new Set(
-              parts.filter((part) => part && String(part).trim())
-            )].join(', ');
-
-            return {
-              address,
-              lat: Number(item.geometry.coordinates[1]),
-              lon: Number(item.geometry.coordinates[0])
-            };
-          })
-          .filter((item) =>
-            item.address &&
-            Number.isFinite(item.lat) &&
-            Number.isFinite(item.lon)
-          );
-
-        setSuggestions(data);
-        setShowSuggestions(true);
-      } catch (err) {
-        if (err.name !== 'AbortError') {
-          console.log('Lỗi gợi ý địa chỉ:', err);
+      } catch (error) {
+        if (error.name !== 'CanceledError' && error.name !== 'AbortError') {
+          console.log('Lỗi tìm kiếm địa chỉ:', error);
           setSuggestions([]);
           setShowSuggestions(false);
         }
@@ -782,9 +748,16 @@ function CheckoutView({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [form.shipping_address]);
+  }, [
+    form.shipping_address,
+    selectedLocation,
+    selectedAddressText
+  ]);
 
-  // Chọn địa chỉ gợi ý và lưu tọa độ
+  // ========================================
+  // 2. CHỌN ĐỊA CHỈ GỢI Ý
+  // ========================================
+
   const handleSelectAddress = (item) => {
     setForm((prev) => ({
       ...prev,
@@ -792,17 +765,21 @@ function CheckoutView({
     }));
 
     setSelectedLocation({
-      lat: item.lat,
-      lon: item.lon
+      lat: Number(item.lat),
+      lon: Number(item.lon)
     });
 
+    setSelectedAddressText(item.address);
     setSuggestions([]);
     setShowSuggestions(false);
     setShippingInfo(null);
     setCalculatedAddress('');
   };
 
-  // Tính phí giao hàng
+  // ========================================
+  // 3. TÍNH PHÍ GIAO HÀNG
+  // ========================================
+
   const handleCalculateShipping = async () => {
     if (!form.shipping_address.trim()) {
       alert('Vui lòng nhập địa chỉ giao hàng!');
@@ -810,7 +787,7 @@ function CheckoutView({
     }
 
     if (!selectedLocation) {
-      alert('Vui lòng chọn một địa chỉ trong danh sách gợi ý trước khi tính phí!');
+      alert('Vui lòng chọn địa chỉ trong danh sách gợi ý!');
       return;
     }
 
@@ -820,7 +797,7 @@ function CheckoutView({
       setCalculatedAddress('');
 
       const res = await API.post('/api/orders/shipping-fee', {
-        shipping_address: form.shipping_address,
+        shipping_address: form.shipping_address.trim(),
         shipping_lat: selectedLocation.lat,
         shipping_lon: selectedLocation.lon
       });
@@ -832,23 +809,31 @@ function CheckoutView({
         });
 
         setCalculatedAddress(form.shipping_address.trim());
+
         alert('Tính phí vận chuyển thành công!');
       } else {
         alert(res.data?.message || 'Không thể tính phí vận chuyển!');
       }
-    } catch (err) {
-      alert(err.response?.data?.message || err.message);
+    } catch (error) {
+      alert(
+        error.response?.data?.message ||
+        error.message ||
+        'Không thể tính phí vận chuyển!'
+      );
     } finally {
       setLoadingShipping(false);
     }
   };
 
-  // Đặt hàng
+  // ========================================
+  // 4. ĐẶT HÀNG
+  // ========================================
+
   const handleSubmit = async (e) => {
     e.preventDefault();
 
     if (!currentUser) {
-      alert('Vui lòng đăng nhập tài khoản trước khi đặt hàng!');
+      alert('Vui lòng đăng nhập trước khi đặt hàng!');
       return onRequireLogin();
     }
 
@@ -857,7 +842,10 @@ function CheckoutView({
       return;
     }
 
-    if (!shippingInfo || calculatedAddress !== form.shipping_address.trim()) {
+    if (
+      !shippingInfo ||
+      calculatedAddress !== form.shipping_address.trim()
+    ) {
       alert('Vui lòng tính phí vận chuyển trước khi đặt hàng!');
       return;
     }
@@ -873,24 +861,41 @@ function CheckoutView({
       });
 
       if (res.data?.success) {
-        alert(
-          `Đặt hàng thành công!\n` +
+        let message =
+          `Đặt hàng thành công!\n\n` +
           `Mã đơn hàng: ${res.data.order_code}\n` +
           `Tiền sản phẩm: ${Number(res.data.subtotal).toLocaleString('vi-VN')}đ\n` +
           `Phí vận chuyển: ${Number(res.data.shipping_fee).toLocaleString('vi-VN')}đ\n` +
-          `Tổng thanh toán: ${Number(res.data.total_amount).toLocaleString('vi-VN')}đ`
-        );
+          `Tổng thanh toán: ${Number(res.data.total_amount).toLocaleString('vi-VN')}đ`;
 
+        if (form.payment_method === 'bank_transfer') {
+          message +=
+            `\n\nVui lòng chuyển khoản Techcombank.` +
+            `\nSố tài khoản: 1907 2044 3610 10` +
+            `\nChủ tài khoản: TRUONG MINH KHANG` +
+            `\nNội dung chuyển khoản: ${res.data.order_code}` +
+            `\n\nCửa hàng sẽ xác nhận thanh toán sau khi nhận được tiền.`;
+        }
+
+        alert(message);
         onOrderSuccess();
       }
-    } catch (err) {
-      alert(err.response?.data?.message || err.message);
+    } catch (error) {
+      alert(
+        error.response?.data?.message ||
+        error.message ||
+        'Đặt hàng thất bại!'
+      );
     }
   };
 
   const totalPayment =
     totalCartPrice +
     (shippingInfo ? Number(shippingInfo.shipping_fee) : 0);
+
+  // ========================================
+  // 5. GIAO DIỆN THANH TOÁN
+  // ========================================
 
   return (
     <div className="container" style={{ marginTop: '2rem' }}>
@@ -906,11 +911,15 @@ function CheckoutView({
         onSubmit={handleSubmit}
         style={{
           display: 'grid',
-          gridTemplateColumns: '1.6fr 1fr',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 320px), 1fr))',
           gap: '1.5rem',
           alignItems: 'start'
         }}
       >
+        {/* ================================== */}
+        {/* THÔNG TIN NHẬN HÀNG */}
+        {/* ================================== */}
+
         <div>
           <div className="card">
             <h3 style={{
@@ -926,8 +935,13 @@ function CheckoutView({
               flexDirection: 'column',
               gap: '1rem'
             }}>
+
+              {/* Họ tên */}
               <div className="form-group">
-                <label className="form-label">Họ tên người nhận *</label>
+                <label className="form-label">
+                  Họ tên người nhận *
+                </label>
+
                 <input
                   required
                   placeholder="Nhập họ tên"
@@ -940,8 +954,12 @@ function CheckoutView({
                 />
               </div>
 
+              {/* Số điện thoại */}
               <div className="form-group">
-                <label className="form-label">Số điện thoại *</label>
+                <label className="form-label">
+                  Số điện thoại *
+                </label>
+
                 <input
                   required
                   placeholder="Nhập số điện thoại"
@@ -954,9 +972,11 @@ function CheckoutView({
                 />
               </div>
 
-              {/* ĐỊA CHỈ GIAO HÀNG */}
+              {/* Địa chỉ giao hàng */}
               <div className="form-group">
-                <label className="form-label">Địa chỉ giao hàng *</label>
+                <label className="form-label">
+                  Địa chỉ giao hàng *
+                </label>
 
                 <div style={{ position: 'relative' }}>
                   <input
@@ -975,8 +995,8 @@ function CheckoutView({
                         shipping_address: e.target.value
                       });
 
-                      // Nhập lại địa chỉ thì phải chọn lại tọa độ
                       setSelectedLocation(null);
+                      setSelectedAddressText('');
                       setShippingInfo(null);
                       setCalculatedAddress('');
                     }}
@@ -1085,8 +1105,10 @@ function CheckoutView({
                     color: '#1e40af'
                   }}>
                     <div>
-                      Khoảng cách: <strong>{shippingInfo.distance} km</strong>
+                      Khoảng cách:{' '}
+                      <strong>{shippingInfo.distance} km</strong>
                     </div>
+
                     <div style={{ marginTop: '0.4rem' }}>
                       Phí vận chuyển:{' '}
                       <strong>
@@ -1097,8 +1119,10 @@ function CheckoutView({
                 )}
               </div>
 
+              {/* Ghi chú */}
               <div className="form-group">
                 <label className="form-label">Ghi chú</label>
+
                 <input
                   placeholder="Ví dụ: Gọi trước khi giao"
                   value={form.note}
@@ -1112,7 +1136,10 @@ function CheckoutView({
             </div>
           </div>
 
+          {/* ================================== */}
           {/* PHƯƠNG THỨC THANH TOÁN */}
+          {/* ================================== */}
+
           <div className="card">
             <h3 style={{
               fontSize: '1.05rem',
@@ -1127,13 +1154,20 @@ function CheckoutView({
               flexDirection: 'column',
               gap: '0.75rem'
             }}>
+
+              {/* COD */}
               <label style={{
                 display: 'flex',
                 gap: '0.75rem',
                 padding: '1rem',
-                border: '1px solid #bfdbfe',
+                border: form.payment_method === 'cod'
+                  ? '1px solid #2563eb'
+                  : '1px solid #bfdbfe',
                 borderRadius: '8px',
-                cursor: 'pointer'
+                cursor: 'pointer',
+                background: form.payment_method === 'cod'
+                  ? '#eff6ff'
+                  : '#fff'
               }}>
                 <input
                   type="radio"
@@ -1144,21 +1178,32 @@ function CheckoutView({
                     payment_method: 'cod'
                   })}
                 />
+
                 <div>
                   <strong>Thanh toán khi nhận hàng (COD)</strong>
-                  <div style={{ fontSize: '0.82rem', color: '#64748b' }}>
+
+                  <div style={{
+                    fontSize: '0.82rem',
+                    color: '#64748b'
+                  }}>
                     Trả tiền khi nhận được hàng.
                   </div>
                 </div>
               </label>
 
+              {/* Chuyển khoản */}
               <label style={{
                 display: 'flex',
                 gap: '0.75rem',
                 padding: '1rem',
-                border: '1px solid #bfdbfe',
+                border: form.payment_method === 'bank_transfer'
+                  ? '1px solid #2563eb'
+                  : '1px solid #bfdbfe',
                 borderRadius: '8px',
-                cursor: 'pointer'
+                cursor: 'pointer',
+                background: form.payment_method === 'bank_transfer'
+                  ? '#eff6ff'
+                  : '#fff'
               }}>
                 <input
                   type="radio"
@@ -1169,18 +1214,131 @@ function CheckoutView({
                     payment_method: 'bank_transfer'
                   })}
                 />
+
                 <div>
                   <strong>Chuyển khoản ngân hàng</strong>
-                  <div style={{ fontSize: '0.82rem', color: '#64748b' }}>
+
+                  <div style={{
+                    fontSize: '0.82rem',
+                    color: '#64748b'
+                  }}>
                     Chuyển khoản qua ngân hàng Techcombank.
                   </div>
                 </div>
               </label>
             </div>
+
+            {/* ================================== */}
+            {/* THÔNG TIN TECHCOMBANK + QR */}
+            {/* Chỉ hiện khi chọn chuyển khoản */}
+            {/* ================================== */}
+
+            {form.payment_method === 'bank_transfer' && (
+              <div style={{
+                marginTop: '1rem',
+                padding: '1rem',
+                background: '#eff6ff',
+                border: '1px solid #bfdbfe',
+                borderRadius: '8px'
+              }}>
+                <h4 style={{
+                  fontSize: '1rem',
+                  fontWeight: '700',
+                  marginBottom: '1rem',
+                  color: '#1e40af'
+                }}>
+                  Thông tin chuyển khoản ngân hàng
+                </h4>
+
+                <div style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: '1.25rem',
+                  alignItems: 'center'
+                }}>
+
+                  {/* Thông tin tài khoản */}
+                  <div style={{
+                    flex: '1',
+                    minWidth: '200px'
+                  }}>
+                    <p style={{ marginBottom: '0.65rem' }}>
+                      Ngân hàng:{' '}
+                      <strong>Techcombank</strong>
+                    </p>
+
+                    <p style={{ marginBottom: '0.65rem' }}>
+                      Số tài khoản:
+                      <br />
+
+                      <strong style={{
+                        fontSize: '1.1rem',
+                        color: '#1d4ed8'
+                      }}>
+                        1907 2044 3610 10
+                      </strong>
+                    </p>
+
+                    <p style={{ marginBottom: '0.65rem' }}>
+                      Tên chủ tài khoản:
+                      <br />
+
+                      <strong>TRUONG MINH KHANG</strong>
+                    </p>
+
+                    <p style={{
+                      fontSize: '0.82rem',
+                      color: '#475569',
+                      marginTop: '1rem',
+                      lineHeight: '1.5'
+                    }}>
+                      Sau khi đặt hàng thành công, vui lòng sử dụng mã đơn hàng
+                      làm nội dung chuyển khoản để cửa hàng xác nhận thanh toán.
+                    </p>
+                  </div>
+
+                  {/* Mã QR */}
+                  <div style={{
+                    flex: '1',
+                    minWidth: '180px',
+                    textAlign: 'center'
+                  }}>
+                    <img
+                      src="/images/techcombank-qr.webp"
+                      alt="Mã QR chuyển khoản Techcombank"
+                      style={{
+                        display: 'block',
+                        width: '100%',
+                        maxWidth: '220px',
+                        margin: '0 auto',
+                        borderRadius: '8px',
+                        background: '#fff',
+                        border: '1px solid #e2e8f0',
+                        padding: '5px'
+                      }}
+                      onError={(e) => {
+                        e.currentTarget.style.display = 'none';
+                      }}
+                    />
+
+                    <div style={{
+                      fontSize: '0.8rem',
+                      color: '#64748b',
+                      marginTop: '0.5rem'
+                    }}>
+                      Quét mã QR bằng ứng dụng ngân hàng
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
+        {/* ================================== */}
         {/* TÓM TẮT ĐƠN HÀNG */}
+        {/* ================================== */}
+
         <div className="card">
           <h3 style={{
             fontSize: '1.05rem',
@@ -1196,20 +1354,22 @@ function CheckoutView({
             gap: '0.75rem',
             marginBottom: '1rem'
           }}>
-            {cart.map((it) => (
+            {cart.map((item) => (
               <div
-                key={it.id}
+                key={item.id}
                 style={{
                   display: 'flex',
                   justifyContent: 'space-between',
+                  gap: '0.75rem',
                   fontSize: '0.9rem'
                 }}
               >
                 <span style={{ color: '#334155' }}>
-                  {it.name} × {it.quantity}
+                  {item.name} × {item.quantity}
                 </span>
-                <strong>
-                  {(Number(it.price) * it.quantity).toLocaleString('vi-VN')}đ
+
+                <strong style={{ whiteSpace: 'nowrap' }}>
+                  {(Number(item.price) * item.quantity).toLocaleString('vi-VN')}đ
                 </strong>
               </div>
             ))}
@@ -1228,7 +1388,10 @@ function CheckoutView({
               justifyContent: 'space-between'
             }}>
               <span>Tiền sản phẩm</span>
-              <strong>{totalCartPrice.toLocaleString('vi-VN')}đ</strong>
+
+              <strong>
+                {totalCartPrice.toLocaleString('vi-VN')}đ
+              </strong>
             </div>
 
             <div style={{
@@ -1236,6 +1399,7 @@ function CheckoutView({
               justifyContent: 'space-between'
             }}>
               <span>Phí vận chuyển</span>
+
               <strong>
                 {shippingInfo
                   ? Number(shippingInfo.shipping_fee).toLocaleString('vi-VN') + 'đ'
@@ -1261,6 +1425,7 @@ function CheckoutView({
               fontSize: '1.1rem'
             }}>
               <span>Tổng thanh toán</span>
+
               <span style={{ color: '#1d4ed8' }}>
                 {totalPayment.toLocaleString('vi-VN')}đ
               </span>
