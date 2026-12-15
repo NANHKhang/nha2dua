@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import API from '../api/axios';
 
 export default function UserLayout({ currentUser, onLoginSuccess, onUpdateUser, onLogout }) {
@@ -1468,8 +1468,10 @@ function CheckoutView({
 
 
 
+
 function AuthView({ onLoginSuccess }) {
   const [mode, setMode] = useState('login');
+
   const [loginForm, setLoginForm] = useState({
     email: '',
     password: ''
@@ -1482,23 +1484,95 @@ function AuthView({ onLoginSuccess }) {
     password: ''
   });
 
-  const [otp, setOtp] = useState('');
-  const [otpStep, setOtpStep] = useState(false);
-  const [countdown, setCountdown] = useState(0);
   const [loading, setLoading] = useState(false);
+  const googleButtonRef = useRef(null);
 
-  // Đếm ngược thời gian gửi lại OTP
+  // Xử lý đăng nhập bằng Google
+  const handleGoogleLogin = async (response) => {
+    try {
+      setLoading(true);
+
+      const res = await API.post('/api/auth/google', {
+        credential: response.credential
+      });
+
+      if (res.data?.success) {
+        alert('Đăng nhập Google thành công!');
+        onLoginSuccess(res.data.user);
+      } else {
+        alert(res.data?.message || 'Đăng nhập Google thất bại!');
+      }
+    } catch (err) {
+      console.error('GOOGLE LOGIN ERROR:', err);
+      alert(
+        err.response?.data?.message ||
+        'Không thể đăng nhập bằng Google!'
+      );
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Tải Google Identity Services và hiển thị nút
   useEffect(() => {
-    if (countdown <= 0) return;
+    if (mode !== 'login') return;
 
-    const timer = setTimeout(() => {
-      setCountdown(countdown - 1);
-    }, 1000);
+    const initializeGoogle = () => {
+      if (!window.google || !googleButtonRef.current) return;
 
-    return () => clearTimeout(timer);
-  }, [countdown]);
+      const clientId = import.meta.env.VITE_GOOGLE_CLIENT_ID;
 
+      if (!clientId) {
+        console.error('Chưa cấu hình VITE_GOOGLE_CLIENT_ID');
+        return;
+      }
+
+      window.google.accounts.id.initialize({
+        client_id: clientId,
+        callback: handleGoogleLogin
+      });
+
+      googleButtonRef.current.innerHTML = '';
+
+      window.google.accounts.id.renderButton(
+        googleButtonRef.current,
+        {
+          theme: 'outline',
+          size: 'large',
+          shape: 'rectangular',
+          text: 'continue_with',
+          width: 350
+        }
+      );
+    };
+
+    const scriptId = 'google-identity-services';
+
+    let script = document.getElementById(scriptId);
+
+    if (!script) {
+      script = document.createElement('script');
+      script.id = scriptId;
+      script.src = 'https://accounts.google.com/gsi/client';
+      script.async = true;
+      script.defer = true;
+      script.onload = initializeGoogle;
+      document.head.appendChild(script);
+    } else if (window.google) {
+      initializeGoogle();
+    } else {
+      script.addEventListener('load', initializeGoogle);
+    }
+
+    return () => {
+      if (script) {
+        script.removeEventListener('load', initializeGoogle);
+      }
+    };
+  }, [mode]);
+  // =========================
   // ĐĂNG NHẬP
+  // =========================
   const handleLogin = async (e) => {
     e.preventDefault();
 
@@ -1510,6 +1584,8 @@ function AuthView({ onLoginSuccess }) {
       if (res.data?.success) {
         alert('Đăng nhập thành công!');
         onLoginSuccess(res.data.user);
+      } else {
+        alert(res.data?.message || 'Đăng nhập thất bại!');
       }
     } catch (err) {
       alert(err.response?.data?.message || 'Đăng nhập thất bại!');
@@ -1518,19 +1594,13 @@ function AuthView({ onLoginSuccess }) {
     }
   };
 
-  
-// GỬI OTP
-const handleSendOtp = async (e) => {
-    if (e) e.preventDefault();
+  // =========================
+  // ĐĂNG KÝ TRỰC TIẾP
+  // =========================
+  const handleRegister = async (e) => {
+    e.preventDefault();
 
-    // Không cho gửi khi đang xử lý
-    if (loading) return;
-
-    if (
-      !regForm.full_name.trim() ||
-      !regForm.email.trim() ||
-      !regForm.password
-    ) {
+    if (!regForm.full_name.trim() || !regForm.email.trim() || !regForm.password) {
       alert('Vui lòng nhập đầy đủ họ tên, email và mật khẩu!');
       return;
     }
@@ -1543,7 +1613,7 @@ const handleSendOtp = async (e) => {
     try {
       setLoading(true);
 
-      const res = await API.post('/api/auth/send-otp', {
+      const res = await API.post('/api/auth/register', {
         full_name: regForm.full_name.trim(),
         email: regForm.email.trim().toLowerCase(),
         phone: regForm.phone.trim(),
@@ -1551,64 +1621,25 @@ const handleSendOtp = async (e) => {
       });
 
       if (res.data?.success) {
-        setOtpStep(true);
-        setOtp('');
-        setCountdown(60);
-        alert('Mã OTP đã được gửi đến email của bạn!');
-      } else {
-        alert(res.data?.message || 'Không gửi được mã OTP!');
-      }
+        alert('Đăng ký tài khoản thành công!');
 
-    } catch (err) {
-      console.error('Lỗi gửi OTP:', {
-        status: err.response?.status,
-        message: err.response?.data?.message || err.message
-      });
-
-      alert(
-        err.response?.data?.message ||
-        'Không thể kết nối máy chủ. Vui lòng thử lại!'
-      );
-
-    } finally {
-      setLoading(false);
-    }
-  };
-
-
-  // XÁC MINH OTP VÀ ĐĂNG KÝ
-  const handleVerifyOtp = async (e) => {
-    e.preventDefault();
-
-    if (!/^\d{6}$/.test(otp)) {
-      alert('Vui lòng nhập mã OTP gồm 6 chữ số!');
-      return;
-    }
-
-    try {
-      setLoading(true);
-
-      const res = await API.post('/api/auth/verify-otp', {
-        email: regForm.email,
-        otp
-      });
-
-      if (res.data?.success) {
-        alert('Xác minh email và đăng ký thành công!');
+        // Tự động đăng nhập sau khi đăng ký
         onLoginSuccess(res.data.user);
+      } else {
+        alert(res.data?.message || 'Đăng ký thất bại!');
       }
     } catch (err) {
-      alert(err.response?.data?.message || 'Xác minh OTP thất bại!');
+      alert(err.response?.data?.message || 'Đăng ký thất bại!');
     } finally {
       setLoading(false);
     }
   };
 
+  // =========================
+  // CHUYỂN QUA LẠI ĐĂNG NHẬP / ĐĂNG KÝ
+  // =========================
   const switchMode = (nextMode) => {
     setMode(nextMode);
-    setOtpStep(false);
-    setOtp('');
-    setCountdown(0);
   };
 
   const inputStyle = {
@@ -1678,6 +1709,7 @@ const handleSendOtp = async (e) => {
             }}>
               <div>
                 <label className="form-label">Email *</label>
+
                 <input
                   required
                   type="email"
@@ -1693,6 +1725,7 @@ const handleSendOtp = async (e) => {
 
               <div>
                 <label className="form-label">Mật khẩu *</label>
+
                 <input
                   required
                   type="password"
@@ -1709,18 +1742,41 @@ const handleSendOtp = async (e) => {
               <button
                 type="submit"
                 disabled={loading}
-                style={{ ...primaryButton, opacity: loading ? 0.6 : 1 }}
+                style={{
+                  ...primaryButton,
+                  opacity: loading ? 0.6 : 1
+                }}
               >
                 {loading ? 'Đang đăng nhập...' : 'ĐĂNG NHẬP'}
               </button>
             </form>
+            <div style={{
+              marginTop: '1.2rem',
+              textAlign: 'center'
+            }}>
+              <p style={{
+                color: '#64748b',
+                fontSize: '0.9rem',
+                marginBottom: '0.8rem'
+              }}>
+                Hoặc đăng nhập bằng
+              </p>
 
+              <div
+                ref={googleButtonRef}
+                style={{
+                  display: 'flex',
+                  justifyContent: 'center'
+                }}
+              />
+            </div>
             <p style={{
               textAlign: 'center',
               marginTop: '1.5rem',
               color: '#64748b'
             }}>
               Chưa có tài khoản?{' '}
+
               <span
                 onClick={() => switchMode('register')}
                 style={{
@@ -1736,7 +1792,7 @@ const handleSendOtp = async (e) => {
         )}
 
         {/* ================= ĐĂNG KÝ ================= */}
-        {mode === 'register' && !otpStep && (
+        {mode === 'register' && (
           <>
             <h2 style={{
               fontSize: '1.35rem',
@@ -1756,13 +1812,14 @@ const handleSendOtp = async (e) => {
               Nhập thông tin để đăng ký thành viên Nhà 2 Đứa
             </p>
 
-            <form onSubmit={handleSendOtp} style={{
+            <form onSubmit={handleRegister} style={{
               display: 'flex',
               flexDirection: 'column',
               gap: '1rem'
             }}>
               <div>
                 <label className="form-label">Họ và tên *</label>
+
                 <input
                   required
                   placeholder="Nhập họ và tên"
@@ -1777,6 +1834,7 @@ const handleSendOtp = async (e) => {
 
               <div>
                 <label className="form-label">Email *</label>
+
                 <input
                   required
                   type="email"
@@ -1792,6 +1850,7 @@ const handleSendOtp = async (e) => {
 
               <div>
                 <label className="form-label">Số điện thoại</label>
+
                 <input
                   type="tel"
                   placeholder="Không bắt buộc"
@@ -1806,6 +1865,7 @@ const handleSendOtp = async (e) => {
 
               <div>
                 <label className="form-label">Mật khẩu *</label>
+
                 <input
                   required
                   type="password"
@@ -1823,9 +1883,12 @@ const handleSendOtp = async (e) => {
               <button
                 type="submit"
                 disabled={loading}
-                style={{ ...primaryButton, opacity: loading ? 0.6 : 1 }}
+                style={{
+                  ...primaryButton,
+                  opacity: loading ? 0.6 : 1
+                }}
               >
-                {loading ? 'Đang gửi mã...' : 'GỬI MÃ XÁC MINH'}
+                {loading ? 'Đang tạo tài khoản...' : 'ĐĂNG KÝ'}
               </button>
             </form>
 
@@ -1835,6 +1898,7 @@ const handleSendOtp = async (e) => {
               color: '#64748b'
             }}>
               Đã có tài khoản?{' '}
+
               <span
                 onClick={() => switchMode('login')}
                 style={{
@@ -1849,111 +1913,6 @@ const handleSendOtp = async (e) => {
           </>
         )}
 
-        {/* ================= NHẬP OTP ================= */}
-        {mode === 'register' && otpStep && (
-          <>
-            <h2 style={{
-              fontSize: '1.35rem',
-              fontWeight: '700',
-              textAlign: 'center',
-              marginBottom: '0.75rem'
-            }}>
-              Xác minh email
-            </h2>
-
-            <p style={{
-              textAlign: 'center',
-              color: '#64748b',
-              lineHeight: '1.6',
-              marginBottom: '1.5rem'
-            }}>
-              Mã xác minh đã được gửi đến
-              <br />
-              <strong style={{ color: '#1e3a8a' }}>
-                {regForm.email}
-              </strong>
-            </p>
-
-            <form onSubmit={handleVerifyOtp} style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '1rem'
-            }}>
-              <div>
-                <label className="form-label">Mã OTP gồm 6 chữ số</label>
-                <input
-                  required
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={6}
-                  placeholder="000000"
-                  value={otp}
-                  onChange={(e) => setOtp(
-                    e.target.value.replace(/\D/g, '').slice(0, 6)
-                  )}
-                  style={{
-                    ...inputStyle,
-                    textAlign: 'center',
-                    fontSize: '1.5rem',
-                    letterSpacing: '0.6rem',
-                    fontWeight: '700'
-                  }}
-                />
-              </div>
-
-              <button
-                type="submit"
-                disabled={loading}
-                style={{ ...primaryButton, opacity: loading ? 0.6 : 1 }}
-              >
-                {loading ? 'Đang xác minh...' : 'XÁC MINH VÀ TẠO TÀI KHOẢN'}
-              </button>
-            </form>
-
-            <div style={{
-              textAlign: 'center',
-              marginTop: '1.25rem',
-              fontSize: '0.9rem'
-            }}>
-              {countdown > 0 ? (
-                <span style={{ color: '#64748b' }}>
-                  Gửi lại mã sau {countdown} giây
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  disabled={loading}
-                  onClick={() => handleSendOtp()}
-                  style={{
-                    border: 'none',
-                    background: 'none',
-                    color: '#1d4ed8',
-                    fontWeight: '700',
-                    cursor: 'pointer'
-                  }}
-                >
-                  Gửi lại mã OTP
-                </button>
-              )}
-            </div>
-
-            <p style={{ textAlign: 'center', marginTop: '1rem' }}>
-              <span
-                onClick={() => {
-                  setOtpStep(false);
-                  setOtp('');
-                }}
-                style={{
-                  color: '#64748b',
-                  cursor: 'pointer',
-                  fontSize: '0.88rem'
-                }}
-              >
-                ← Quay lại chỉnh sửa thông tin
-              </span>
-            </p>
-          </>
-        )}
       </div>
     </div>
   );
