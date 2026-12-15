@@ -1514,11 +1514,18 @@ function AuthView({ onLoginSuccess }) {
   };
 
   // Tải Google Identity Services và hiển thị nút
+  
   useEffect(() => {
     if (mode !== 'login') return;
 
     const initializeGoogle = () => {
-      if (!window.google || !googleButtonRef.current) return;
+      if (
+        !window.google ||
+        !googleButtonRef.current ||
+        googleInitialized.current
+      ) {
+        return;
+      }
 
       const clientId = import.meta.env.VITE_GOOGLE_CLIENT_ID;
 
@@ -1531,6 +1538,8 @@ function AuthView({ onLoginSuccess }) {
         client_id: clientId,
         callback: handleGoogleLogin
       });
+
+      googleInitialized.current = true;
 
       googleButtonRef.current.innerHTML = '';
 
@@ -1547,7 +1556,6 @@ function AuthView({ onLoginSuccess }) {
     };
 
     const scriptId = 'google-identity-services';
-
     let script = document.getElementById(scriptId);
 
     if (!script) {
@@ -1570,6 +1578,7 @@ function AuthView({ onLoginSuccess }) {
       }
     };
   }, [mode]);
+
   // =========================
   // ĐĂNG NHẬP
   // =========================
