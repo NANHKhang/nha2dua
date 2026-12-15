@@ -1467,48 +1467,462 @@ function CheckoutView({
 
 
 
-function AuthView({ onLoginSuccess }) {
-  const [loginForm, setLoginForm] = useState({ email: '', password: '' });
-  const [regForm, setRegForm] = useState({ full_name: '', email: '', phone: '', password: '' });
 
+function AuthView({ onLoginSuccess }) {
+  const [mode, setMode] = useState('login');
+  const [loginForm, setLoginForm] = useState({
+    email: '',
+    password: ''
+  });
+
+  const [regForm, setRegForm] = useState({
+    full_name: '',
+    email: '',
+    phone: '',
+    password: ''
+  });
+
+  const [otp, setOtp] = useState('');
+  const [otpStep, setOtpStep] = useState(false);
+  const [countdown, setCountdown] = useState(0);
+  const [loading, setLoading] = useState(false);
+
+  // Đếm ngược thời gian gửi lại OTP
+  useEffect(() => {
+    if (countdown <= 0) return;
+
+    const timer = setTimeout(() => {
+      setCountdown(countdown - 1);
+    }, 1000);
+
+    return () => clearTimeout(timer);
+  }, [countdown]);
+
+  // ĐĂNG NHẬP
   const handleLogin = async (e) => {
     e.preventDefault();
+
     try {
+      setLoading(true);
+
       const res = await API.post('/api/auth/login', loginForm);
-      if (res.data?.success) onLoginSuccess(res.data.user);
-    } catch (err) { alert(err.response?.data?.message || err.message); }
+
+      if (res.data?.success) {
+        alert('Đăng nhập thành công!');
+        onLoginSuccess(res.data.user);
+      }
+    } catch (err) {
+      alert(err.response?.data?.message || 'Đăng nhập thất bại!');
+    } finally {
+      setLoading(false);
+    }
   };
 
-  const handleRegister = async (e) => {
-    e.preventDefault();
+  // GỬI OTP
+  const handleSendOtp = async (e) => {
+    if (e) e.preventDefault();
+
+    if (!regForm.full_name.trim() || !regForm.email.trim() || !regForm.password) {
+      alert('Vui lòng nhập đầy đủ họ tên, email và mật khẩu!');
+      return;
+    }
+
     try {
-      const res = await API.post('/api/auth/register', regForm);
-      if (res.data?.success) { alert('Đăng ký tài khoản thành công!'); onLoginSuccess(res.data.user); }
-    } catch (err) { alert(err.response?.data?.message || err.message); }
+      setLoading(true);
+
+      const res = await API.post('/api/auth/send-otp', regForm);
+
+      if (res.data?.success) {
+        setOtpStep(true);
+        setOtp('');
+        setCountdown(60);
+        alert('Mã OTP đã được gửi đến email của bạn!');
+      }
+    } catch (err) {
+      alert(err.response?.data?.message || 'Không gửi được mã OTP!');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // XÁC MINH OTP VÀ ĐĂNG KÝ
+  const handleVerifyOtp = async (e) => {
+    e.preventDefault();
+
+    if (!/^\d{6}$/.test(otp)) {
+      alert('Vui lòng nhập mã OTP gồm 6 chữ số!');
+      return;
+    }
+
+    try {
+      setLoading(true);
+
+      const res = await API.post('/api/auth/verify-otp', {
+        email: regForm.email,
+        otp
+      });
+
+      if (res.data?.success) {
+        alert('Xác minh email và đăng ký thành công!');
+        onLoginSuccess(res.data.user);
+      }
+    } catch (err) {
+      alert(err.response?.data?.message || 'Xác minh OTP thất bại!');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const switchMode = (nextMode) => {
+    setMode(nextMode);
+    setOtpStep(false);
+    setOtp('');
+    setCountdown(0);
+  };
+
+  const inputStyle = {
+    width: '100%',
+    padding: '0.8rem',
+    border: '1px solid #d1d5db',
+    borderRadius: '7px',
+    fontSize: '0.95rem',
+    boxSizing: 'border-box'
+  };
+
+  const primaryButton = {
+    width: '100%',
+    padding: '0.85rem',
+    background: '#1e3a8a',
+    color: '#fff',
+    border: 'none',
+    borderRadius: '7px',
+    fontWeight: '700',
+    cursor: 'pointer',
+    fontSize: '0.95rem'
   };
 
   return (
-    <div className="container" style={{ marginTop: '3rem' }}>
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '2rem', maxWidth: '900px', margin: '0 auto' }}>
-        <div className="card">
-          <h2 style={{ fontSize: '1.35rem', fontWeight: '800', marginBottom: '1.25rem' }}>Đăng nhập</h2>
-          <form onSubmit={handleLogin} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-            <div className="form-group"><label className="form-label">Email *</label><input required type="email" placeholder="email@example.com" value={loginForm.email} onChange={(e) => setLoginForm({ ...loginForm, email: e.target.value })} className="form-control" /></div>
-            <div className="form-group"><label className="form-label">Mật khẩu *</label><input required type="password" placeholder="••••••" value={loginForm.password} onChange={(e) => setLoginForm({ ...loginForm, password: e.target.value })} className="form-control" /></div>
-            <button type="submit" className="btn btn-primary" style={{ marginTop: '0.5rem', padding: '0.7rem' }}>Đăng nhập</button>
-          </form>
+    <div className="container" style={{
+      maxWidth: '480px',
+      margin: '3rem auto',
+      padding: '0 1rem'
+    }}>
+      <div className="card" style={{
+        padding: '2rem',
+        borderRadius: '12px',
+        boxShadow: '0 4px 20px rgba(0,0,0,0.06)'
+      }}>
+
+        <div style={{ textAlign: 'center', marginBottom: '1.8rem' }}>
+          <h1 style={{
+            fontSize: '1.7rem',
+            fontWeight: '800',
+            color: '#1e3a8a',
+            marginBottom: '0.5rem'
+          }}>
+            Nhà 2 Đứa
+          </h1>
+
+          <p style={{ color: '#64748b', fontSize: '0.9rem' }}>
+            Nội thất cho không gian sống của bạn
+          </p>
         </div>
 
-        <div className="card">
-          <h2 style={{ fontSize: '1.35rem', fontWeight: '800', marginBottom: '1.25rem' }}>Đăng ký tài khoản</h2>
-          <form onSubmit={handleRegister} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-            <div className="form-group"><label className="form-label">Họ tên *</label><input required placeholder="Nhập họ tên" value={regForm.full_name} onChange={(e) => setRegForm({ ...regForm, full_name: e.target.value })} className="form-control" /></div>
-            <div className="form-group"><label className="form-label">Email *</label><input required type="email" placeholder="email@example.com" value={regForm.email} onChange={(e) => setRegForm({ ...regForm, email: e.target.value })} className="form-control" /></div>
-            <div className="form-group"><label className="form-label">Số điện thoại</label><input placeholder="Không bắt buộc" value={regForm.phone} onChange={(e) => setRegForm({ ...regForm, phone: e.target.value })} className="form-control" /></div>
-            <div className="form-group"><label className="form-label">Mật khẩu *</label><input required type="password" placeholder="••••••" value={regForm.password} onChange={(e) => setRegForm({ ...regForm, password: e.target.value })} className="form-control" /></div>
-            <button type="submit" className="btn btn-outline" style={{ marginTop: '0.5rem', padding: '0.7rem', fontWeight: '700' }}>Tạo tài khoản</button>
-          </form>
-        </div>
+        {/* ================= ĐĂNG NHẬP ================= */}
+        {mode === 'login' && (
+          <>
+            <h2 style={{
+              fontSize: '1.35rem',
+              fontWeight: '700',
+              marginBottom: '1.5rem',
+              textAlign: 'center'
+            }}>
+              Đăng nhập
+            </h2>
+
+            <form onSubmit={handleLogin} style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '1rem'
+            }}>
+              <div>
+                <label className="form-label">Email *</label>
+                <input
+                  required
+                  type="email"
+                  placeholder="Nhập email của bạn"
+                  value={loginForm.email}
+                  onChange={(e) => setLoginForm({
+                    ...loginForm,
+                    email: e.target.value
+                  })}
+                  style={inputStyle}
+                />
+              </div>
+
+              <div>
+                <label className="form-label">Mật khẩu *</label>
+                <input
+                  required
+                  type="password"
+                  placeholder="Nhập mật khẩu"
+                  value={loginForm.password}
+                  onChange={(e) => setLoginForm({
+                    ...loginForm,
+                    password: e.target.value
+                  })}
+                  style={inputStyle}
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={loading}
+                style={{ ...primaryButton, opacity: loading ? 0.6 : 1 }}
+              >
+                {loading ? 'Đang đăng nhập...' : 'ĐĂNG NHẬP'}
+              </button>
+            </form>
+
+            <p style={{
+              textAlign: 'center',
+              marginTop: '1.5rem',
+              color: '#64748b'
+            }}>
+              Chưa có tài khoản?{' '}
+              <span
+                onClick={() => switchMode('register')}
+                style={{
+                  color: '#1d4ed8',
+                  fontWeight: '700',
+                  cursor: 'pointer'
+                }}
+              >
+                Đăng ký ngay
+              </span>
+            </p>
+          </>
+        )}
+
+        {/* ================= ĐĂNG KÝ ================= */}
+        {mode === 'register' && !otpStep && (
+          <>
+            <h2 style={{
+              fontSize: '1.35rem',
+              fontWeight: '700',
+              marginBottom: '0.5rem',
+              textAlign: 'center'
+            }}>
+              Tạo tài khoản
+            </h2>
+
+            <p style={{
+              textAlign: 'center',
+              color: '#64748b',
+              fontSize: '0.88rem',
+              marginBottom: '1.5rem'
+            }}>
+              Nhập thông tin để đăng ký thành viên Nhà 2 Đứa
+            </p>
+
+            <form onSubmit={handleSendOtp} style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '1rem'
+            }}>
+              <div>
+                <label className="form-label">Họ và tên *</label>
+                <input
+                  required
+                  placeholder="Nhập họ và tên"
+                  value={regForm.full_name}
+                  onChange={(e) => setRegForm({
+                    ...regForm,
+                    full_name: e.target.value
+                  })}
+                  style={inputStyle}
+                />
+              </div>
+
+              <div>
+                <label className="form-label">Email *</label>
+                <input
+                  required
+                  type="email"
+                  placeholder="Nhập email của bạn"
+                  value={regForm.email}
+                  onChange={(e) => setRegForm({
+                    ...regForm,
+                    email: e.target.value
+                  })}
+                  style={inputStyle}
+                />
+              </div>
+
+              <div>
+                <label className="form-label">Số điện thoại</label>
+                <input
+                  type="tel"
+                  placeholder="Không bắt buộc"
+                  value={regForm.phone}
+                  onChange={(e) => setRegForm({
+                    ...regForm,
+                    phone: e.target.value
+                  })}
+                  style={inputStyle}
+                />
+              </div>
+
+              <div>
+                <label className="form-label">Mật khẩu *</label>
+                <input
+                  required
+                  type="password"
+                  minLength={8}
+                  placeholder="Ít nhất 8 ký tự"
+                  value={regForm.password}
+                  onChange={(e) => setRegForm({
+                    ...regForm,
+                    password: e.target.value
+                  })}
+                  style={inputStyle}
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={loading}
+                style={{ ...primaryButton, opacity: loading ? 0.6 : 1 }}
+              >
+                {loading ? 'Đang gửi mã...' : 'GỬI MÃ XÁC MINH'}
+              </button>
+            </form>
+
+            <p style={{
+              textAlign: 'center',
+              marginTop: '1.5rem',
+              color: '#64748b'
+            }}>
+              Đã có tài khoản?{' '}
+              <span
+                onClick={() => switchMode('login')}
+                style={{
+                  color: '#1d4ed8',
+                  fontWeight: '700',
+                  cursor: 'pointer'
+                }}
+              >
+                Đăng nhập
+              </span>
+            </p>
+          </>
+        )}
+
+        {/* ================= NHẬP OTP ================= */}
+        {mode === 'register' && otpStep && (
+          <>
+            <h2 style={{
+              fontSize: '1.35rem',
+              fontWeight: '700',
+              textAlign: 'center',
+              marginBottom: '0.75rem'
+            }}>
+              Xác minh email
+            </h2>
+
+            <p style={{
+              textAlign: 'center',
+              color: '#64748b',
+              lineHeight: '1.6',
+              marginBottom: '1.5rem'
+            }}>
+              Mã xác minh đã được gửi đến
+              <br />
+              <strong style={{ color: '#1e3a8a' }}>
+                {regForm.email}
+              </strong>
+            </p>
+
+            <form onSubmit={handleVerifyOtp} style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '1rem'
+            }}>
+              <div>
+                <label className="form-label">Mã OTP gồm 6 chữ số</label>
+                <input
+                  required
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  placeholder="000000"
+                  value={otp}
+                  onChange={(e) => setOtp(
+                    e.target.value.replace(/\D/g, '').slice(0, 6)
+                  )}
+                  style={{
+                    ...inputStyle,
+                    textAlign: 'center',
+                    fontSize: '1.5rem',
+                    letterSpacing: '0.6rem',
+                    fontWeight: '700'
+                  }}
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={loading}
+                style={{ ...primaryButton, opacity: loading ? 0.6 : 1 }}
+              >
+                {loading ? 'Đang xác minh...' : 'XÁC MINH VÀ TẠO TÀI KHOẢN'}
+              </button>
+            </form>
+
+            <div style={{
+              textAlign: 'center',
+              marginTop: '1.25rem',
+              fontSize: '0.9rem'
+            }}>
+              {countdown > 0 ? (
+                <span style={{ color: '#64748b' }}>
+                  Gửi lại mã sau {countdown} giây
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => handleSendOtp()}
+                  style={{
+                    border: 'none',
+                    background: 'none',
+                    color: '#1d4ed8',
+                    fontWeight: '700',
+                    cursor: 'pointer'
+                  }}
+                >
+                  Gửi lại mã OTP
+                </button>
+              )}
+            </div>
+
+            <p style={{ textAlign: 'center', marginTop: '1rem' }}>
+              <span
+                onClick={() => {
+                  setOtpStep(false);
+                  setOtp('');
+                }}
+                style={{
+                  color: '#64748b',
+                  cursor: 'pointer',
+                  fontSize: '0.88rem'
+                }}
+              >
+                ← Quay lại chỉnh sửa thông tin
+              </span>
+            </p>
+          </>
+        )}
       </div>
     </div>
   );
