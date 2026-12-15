@@ -1518,32 +1518,63 @@ function AuthView({ onLoginSuccess }) {
     }
   };
 
-  // GỬI OTP
-  const handleSendOtp = async (e) => {
+  
+// GỬI OTP
+const handleSendOtp = async (e) => {
     if (e) e.preventDefault();
 
-    if (!regForm.full_name.trim() || !regForm.email.trim() || !regForm.password) {
+    // Không cho gửi khi đang xử lý
+    if (loading) return;
+
+    if (
+      !regForm.full_name.trim() ||
+      !regForm.email.trim() ||
+      !regForm.password
+    ) {
       alert('Vui lòng nhập đầy đủ họ tên, email và mật khẩu!');
+      return;
+    }
+
+    if (regForm.password.length < 8) {
+      alert('Mật khẩu phải có ít nhất 8 ký tự!');
       return;
     }
 
     try {
       setLoading(true);
 
-      const res = await API.post('/api/auth/send-otp', regForm);
+      const res = await API.post('/api/auth/send-otp', {
+        full_name: regForm.full_name.trim(),
+        email: regForm.email.trim().toLowerCase(),
+        phone: regForm.phone.trim(),
+        password: regForm.password
+      });
 
       if (res.data?.success) {
         setOtpStep(true);
         setOtp('');
         setCountdown(60);
         alert('Mã OTP đã được gửi đến email của bạn!');
+      } else {
+        alert(res.data?.message || 'Không gửi được mã OTP!');
       }
+
     } catch (err) {
-      alert(err.response?.data?.message || 'Không gửi được mã OTP!');
+      console.error('Lỗi gửi OTP:', {
+        status: err.response?.status,
+        message: err.response?.data?.message || err.message
+      });
+
+      alert(
+        err.response?.data?.message ||
+        'Không thể kết nối máy chủ. Vui lòng thử lại!'
+      );
+
     } finally {
       setLoading(false);
     }
   };
+
 
   // XÁC MINH OTP VÀ ĐĂNG KÝ
   const handleVerifyOtp = async (e) => {

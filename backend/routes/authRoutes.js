@@ -13,7 +13,10 @@ const transporter = nodemailer.createTransport({
   auth: {
     user: process.env.GMAIL_USER,
     pass: process.env.GMAIL_APP_PASSWORD
-  }
+  },
+  connectionTimeout: 10000,
+  greetingTimeout: 10000,
+  socketTimeout: 15000
 });
 
 // Mã hóa OTP trước khi lưu database
@@ -34,8 +37,6 @@ function isBcryptHash(password) {
 // POST /api/auth/send-otp
 // =====================================================
 router.post('/send-otp', async (req, res) => {
-  console.log('========== NHAN YEU CAU GUI OTP ==========');
-  console.log('Du lieu nhan duoc:', req.body);
   const { email, password, full_name, phone } = req.body;
 
   if (!email || !password || !full_name) {
@@ -146,14 +147,21 @@ router.post('/send-otp', async (req, res) => {
           </div>
         `
       });
+
+      console.log('GUI EMAIL OTP THANH CONG');
+
     } catch (mailError) {
-      // Xóa OTP nếu gửi email thất bại
+      console.error('SMTP ERROR:', {
+        code: mailError.code,
+        command: mailError.command,
+        responseCode: mailError.responseCode,
+        message: mailError.message
+      });
+
       await db.query(
         'DELETE FROM email_otps WHERE email = ? AND otp_hash = ?',
         [cleanEmail, otpHash]
       );
-
-      console.error('Lỗi gửi Gmail:', mailError);
 
       return res.status(500).json({
         success: false,
@@ -167,11 +175,14 @@ router.post('/send-otp', async (req, res) => {
     });
 
   } catch (error) {
-    console.error('LOI GUI OTP:', error);
+    console.error('SEND OTP ERROR:', {
+      code: error.code,
+      message: error.message
+    });
+
     return res.status(500).json({
       success: false,
-      message: 'Không gửi được mã OTP!',
-      error: error.message
+      message: 'Không gửi được mã OTP!'
     });
   }
 });
