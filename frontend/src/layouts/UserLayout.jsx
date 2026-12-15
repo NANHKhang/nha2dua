@@ -1486,6 +1486,7 @@ function AuthView({ onLoginSuccess }) {
 
   const [loading, setLoading] = useState(false);
   const googleButtonRef = useRef(null);
+  const googleInitialized = useRef(false);
 
   // Xử lý đăng nhập bằng Google
   const handleGoogleLogin = async (response) => {
