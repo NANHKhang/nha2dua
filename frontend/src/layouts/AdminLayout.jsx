@@ -463,6 +463,8 @@ function OrdersView() {
   const [orders, setOrders] = useState([]);
   const [selectedOrder, setSelectedOrder] = useState(null);
   const [orderItems, setOrderItems] = useState([]);
+  const [loadingItems, setLoadingItems] = useState(false);
+  const [itemsError, setItemsError] = useState('');
 
   const load = () => {
     API.get('/api/orders').then((res) => {
@@ -473,8 +475,21 @@ function OrdersView() {
 
   const viewDetails = async (order) => {
     setSelectedOrder(order);
-    const res = await API.get(`/api/orders/${order.id}/items`);
-    if (res.data?.success && Array.isArray(res.data.data)) setOrderItems(res.data.data);
+    setOrderItems([]);
+    setItemsError('');
+    setLoadingItems(true);
+    try {
+      const res = await API.get(`/api/orders/${order.id}/items`);
+      if (res.data?.success && Array.isArray(res.data.data)) {
+        setOrderItems(res.data.data);
+      } else {
+        setItemsError('Không lấy được chi tiết đơn hàng!');
+      }
+    } catch (err) {
+      setItemsError(err.response?.data?.message || 'Không kết nối được server, vui lòng thử lại!');
+    } finally {
+      setLoadingItems(false);
+    }
   };
 
   const updateStatus = async (order, status, payment_status) => {
@@ -536,7 +551,15 @@ function OrdersView() {
       </div>
 
       {selectedOrder && (
-        <div className="card">
+        <div
+          onClick={() => setSelectedOrder(null)}
+          style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.55)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1rem' }}
+        >
+        <div
+          className="card"
+          onClick={(e) => e.stopPropagation()}
+          style={{ width: '100%', maxWidth: '760px', maxHeight: '85vh', overflowY: 'auto', marginBottom: 0 }}
+        >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
             <div>
               <h3 style={{ fontSize: '1.1rem', fontWeight: '700' }}>Chi tiết đơn hàng #{selectedOrder.order_code}</h3>
@@ -560,6 +583,12 @@ function OrdersView() {
               </tr>
             </thead>
             <tbody>
+              {loadingItems && (
+                <tr><td colSpan={4} style={{ textAlign: 'center', color: '#64748b' }}>Đang tải...</td></tr>
+              )}
+              {itemsError && (
+                <tr><td colSpan={4} style={{ textAlign: 'center', color: '#dc2626' }}>{itemsError}</td></tr>
+              )}
               {orderItems.map((it) => (
                 <tr key={it.id}>
                   <td>{it.product_name}</td>
@@ -570,6 +599,11 @@ function OrdersView() {
               ))}
             </tbody>
           </table>
+          <div style={{ textAlign: 'right', marginTop: '0.75rem', fontSize: '0.9rem', color: '#475569' }}>
+            <div>Phí giao hàng: {Number(selectedOrder.shipping_fee || 0).toLocaleString('vi-VN')} ₫</div>
+            <div style={{ fontWeight: '700', color: '#0f172a' }}>Tổng cộng: {Number(selectedOrder.total_amount).toLocaleString('vi-VN')} ₫</div>
+          </div>
+        </div>
         </div>
       )}
     </div>
