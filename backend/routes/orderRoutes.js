@@ -326,6 +326,33 @@ router.post('/shipping-fee', async (req, res) => {
 });
 
 // ========================================
+// HÀM DÙNG CHUNG: TẠO LỖI CHO NGƯỜI DÙNG + TRẢ LẠI TỒN KHO
+// ========================================
+
+// Tạo lỗi có mã trạng thái (400 = lỗi người dùng, 404 = không tìm thấy...)
+function loiNguoiDung(message, status = 400, code = null) {
+  const err = new Error(message);
+  err.status = status;
+  err.code = code;
+  return err;
+}
+
+// Cộng lại số lượng vào kho khi đơn bị hủy
+async function traLaiTonKho(conn, orderId) {
+  const [items] = await conn.query(
+    'SELECT product_id, quantity FROM order_items WHERE order_id = ?',
+    [orderId]
+  );
+
+  for (const it of items) {
+    await conn.query(
+      'UPDATE products SET stock_quantity = stock_quantity + ? WHERE id = ?',
+      [it.quantity, it.product_id]
+    );
+  }
+}
+
+// ========================================
 // 4. TẠO ĐƠN HÀNG (COD HOẶC CHUYỂN KHOẢN)
 // ========================================
 
@@ -379,30 +406,74 @@ router.post('/', async (req, res) => {
     });
   }
 
+  const conn = await db.getConnection();
+
   try {
-    // Tính tiền sản phẩm
-    const subtotal = items.reduce(
-      (sum, item) =>
-        sum + Number(item.price) * Number(item.quantity),
-      0
-    );
-
-    // Backend tự tìm tọa độ và tính phí giao hàng
-    const shippingInfo = await tinhThongTinGiaoHang(
-      shipping_address,
-      shipping_lat,
-      shipping_lon
-    );
-
+    // Backend tự tính phí giao hàng
+    let shippingInfo;
+    try {
+      shippingInfo = await tinhThongTinGiaoHang(
+        shipping_address,
+        shipping_lat,
+        shipping_lon
+      );
+    } catch (e) {
+      throw loiNguoiDung(e.message);
+    }
     const shippingFee = shippingInfo.shipping_fee;
 
-    // Tổng tiền = tiền sản phẩm + phí giao hàng
-    const totalAmount = subtotal + shippingFee;
+    // Bắt đầu giao dịch: có lỗi ở đâu thì hoàn tác hết
+    await conn.beginTransaction();
 
+    // Kiểm tra từng sản phẩm bằng dữ liệu THẬT trong database
+    // (không tin giá và tên do trình duyệt gửi lên)
+    let subtotal = 0;
+    const lines = [];
+
+    for (const item of items) {
+      const qty = Number(item.quantity);
+
+      if (!Number.isInteger(qty) || qty <= 0) {
+        throw loiNguoiDung('Số lượng sản phẩm không hợp lệ!');
+      }
+
+      // FOR UPDATE: khóa dòng để 2 người không mua trùng món cuối cùng
+      const [rows] = await conn.query(
+        'SELECT id, name, price, stock_quantity, is_active FROM products WHERE id = ? FOR UPDATE',
+        [item.id]
+      );
+      const p = rows[0];
+
+      if (!p || Number(p.is_active) !== 1) {
+        throw loiNguoiDung(`Sản phẩm "${item.name}" hiện không còn bán!`, 400, 'STOCK');
+      }
+
+      if (p.stock_quantity <= 0) {
+        throw loiNguoiDung(`Sản phẩm "${p.name}" đã hết hàng!`, 400, 'STOCK');
+      }
+
+      if (qty > p.stock_quantity) {
+        throw loiNguoiDung(
+          `Sản phẩm "${p.name}" chỉ còn ${p.stock_quantity} sản phẩm, bạn đang đặt ${qty}!`,
+          400,
+          'STOCK'
+        );
+      }
+
+      // Trừ kho ngay trong vòng lặp (nếu giỏ có 2 dòng cùng 1 sản phẩm vẫn đúng)
+      await conn.query(
+        'UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ?',
+        [qty, p.id]
+      );
+
+      subtotal += Number(p.price) * qty;
+      lines.push({ product: p, qty });
+    }
+
+    const totalAmount = subtotal + shippingFee;
     const orderCode = 'ORD' + Date.now().toString().slice(-9);
 
-    // Lưu đơn hàng vào database
-    const [orderResult] = await db.query(
+    const [orderResult] = await conn.query(
       `INSERT INTO orders (
         order_code, user_id, status, payment_method,
         payment_status, total_amount, shipping_fee,
@@ -424,28 +495,16 @@ router.post('/', async (req, res) => {
 
     const orderId = orderResult.insertId;
 
-    // Lưu sản phẩm và cập nhật tồn kho
-    for (const item of items) {
-      await db.query(
+    for (const line of lines) {
+      await conn.query(
         `INSERT INTO order_items
         (order_id, product_id, product_name, unit_price, quantity)
         VALUES (?, ?, ?, ?, ?)`,
-        [
-          orderId,
-          item.id,
-          item.name,
-          item.price,
-          item.quantity
-        ]
-      );
-
-      await db.query(
-        `UPDATE products
-        SET stock_quantity = GREATEST(stock_quantity - ?, 0)
-        WHERE id = ?`,
-        [item.quantity, item.id]
+        [orderId, line.product.id, line.product.name, line.product.price, line.qty]
       );
     }
+
+    await conn.commit();
 
     res.status(201).json({
       success: true,
@@ -460,25 +519,133 @@ router.post('/', async (req, res) => {
     });
 
   } catch (error) {
-    res.status(500).json({
+    await conn.rollback();
+
+    res.status(error.status || 500).json({
       success: false,
+      code: error.code || null,
       message: error.message
     });
+  } finally {
+    conn.release();
   }
 });
 
 // ========================================
-// 5. CẬP NHẬT TRẠNG THÁI ĐƠN HÀNG & THANH TOÁN
+// 5. KHÁCH TỰ HỦY ĐƠN (CHỈ KHI ĐƠN CÒN "CHỜ XÁC NHẬN")
 // ========================================
+
+router.put('/:id/cancel', async (req, res) => {
+  const { user_id } = req.body;
+  const conn = await db.getConnection();
+
+  try {
+    await conn.beginTransaction();
+
+    const [rows] = await conn.query(
+      'SELECT * FROM orders WHERE id = ? FOR UPDATE',
+      [req.params.id]
+    );
+    const order = rows[0];
+
+    if (!order) {
+      throw loiNguoiDung('Không tìm thấy đơn hàng!', 404);
+    }
+
+    // Chỉ chủ đơn mới được hủy
+    if (!user_id || Number(order.user_id) !== Number(user_id)) {
+      throw loiNguoiDung('Bạn không có quyền hủy đơn hàng này!', 403);
+    }
+
+    if (order.status === 'cancelled') {
+      throw loiNguoiDung('Đơn hàng này đã được hủy trước đó!');
+    }
+
+    if (order.status !== 'pending') {
+      throw loiNguoiDung(
+        'Đơn hàng đã được cửa hàng xác nhận nên không thể tự hủy. Vui lòng liên hệ cửa hàng!'
+      );
+    }
+
+    if (order.payment_status === 'paid') {
+      throw loiNguoiDung(
+        'Đơn hàng đã thanh toán nên không thể tự hủy. Vui lòng liên hệ cửa hàng để được hoàn tiền!'
+      );
+    }
+
+    await traLaiTonKho(conn, order.id);
+
+    await conn.query(
+      "UPDATE orders SET status = 'cancelled' WHERE id = ?",
+      [order.id]
+    );
+
+    await conn.commit();
+
+    res.json({
+      success: true,
+      message: 'Đã hủy đơn hàng thành công!'
+    });
+
+  } catch (error) {
+    await conn.rollback();
+
+    res.status(error.status || 500).json({
+      success: false,
+      message: error.message
+    });
+  } finally {
+    conn.release();
+  }
+});
+
+// ========================================
+// 6. ADMIN CẬP NHẬT TRẠNG THÁI ĐƠN HÀNG & THANH TOÁN
+// ========================================
+
+const TRANG_THAI_HOP_LE = ['pending', 'confirmed', 'shipping', 'completed', 'cancelled'];
 
 router.put('/:id/status', async (req, res) => {
   const { status, payment_status } = req.body;
 
+  if (!TRANG_THAI_HOP_LE.includes(status)) {
+    return res.status(400).json({
+      success: false,
+      message: 'Trạng thái đơn hàng không hợp lệ!'
+    });
+  }
+
+  const conn = await db.getConnection();
+
   try {
-    await db.query(
+    await conn.beginTransaction();
+
+    const [rows] = await conn.query(
+      'SELECT status FROM orders WHERE id = ? FOR UPDATE',
+      [req.params.id]
+    );
+    const order = rows[0];
+
+    if (!order) {
+      throw loiNguoiDung('Không tìm thấy đơn hàng!', 404);
+    }
+
+    // Đơn đã hủy thì không mở lại (vì kho đã được trả)
+    if (order.status === 'cancelled' && status !== 'cancelled') {
+      throw loiNguoiDung('Đơn hàng đã hủy, không thể mở lại!');
+    }
+
+    // Admin chuyển sang "Đã hủy" thì cũng trả hàng về kho
+    if (order.status !== 'cancelled' && status === 'cancelled') {
+      await traLaiTonKho(conn, req.params.id);
+    }
+
+    await conn.query(
       'UPDATE orders SET status = ?, payment_status = ? WHERE id = ?',
       [status, payment_status, req.params.id]
     );
+
+    await conn.commit();
 
     res.json({
       success: true,
@@ -486,10 +653,14 @@ router.put('/:id/status', async (req, res) => {
     });
 
   } catch (error) {
-    res.status(500).json({
+    await conn.rollback();
+
+    res.status(error.status || 500).json({
       success: false,
       message: error.message
     });
+  } finally {
+    conn.release();
   }
 });
 

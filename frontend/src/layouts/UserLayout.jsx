@@ -1,9 +1,107 @@
 import { useState, useEffect, useRef } from 'react';
 import API from '../api/axios';
 
+/* ============================================================================
+   TIỆN ÍCH DÙNG CHUNG
+============================================================================ */
+
+// Ảnh dùng cho banner và menu danh mục
+const HERO_IMG = 'https://images.unsplash.com/photo-1555041469-a586c61ea9bc?w=1200&q=80';
+
+// Từ mức này trở xuống thì báo "Sắp hết hàng"
+const LOW_STOCK = 5;
+
+// Bỏ dấu tiếng Việt để gõ "ghe" vẫn tìm ra "Ghế"
+const boDau = (text = '') =>
+  String(text)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toLowerCase();
+
+const formatPrice = (n) => Number(n).toLocaleString('vi-VN') + ' ₫';
+
+/* ============================================================================
+   THÔNG BÁO (THAY CHO alert) — gọi notify('nội dung', 'success' | 'warning' | 'error')
+============================================================================ */
+
+const guessType = (message) => {
+  if (/thành công|^Đã /.test(message)) return 'success';
+  if (/^Vui lòng|hết hàng|chỉ còn/i.test(message)) return 'warning';
+  return 'error';
+};
+
+function notify(message, type) {
+  const text = String(message);
+  window.dispatchEvent(
+    new CustomEvent('shop-toast', { detail: { message: text, type: type || guessType(text) } })
+  );
+}
+
+function Toaster() {
+  const [toasts, setToasts] = useState([]);
+
+  useEffect(() => {
+    const onToast = (e) => {
+      const id = Date.now() + Math.random();
+      const { message, type } = e.detail;
+
+      setToasts((prev) => [...prev.slice(-3), { id, message, type }]);
+
+      // Tin càng dài thì hiện càng lâu
+      const ms = Math.min(9000, 3200 + message.length * 35);
+      setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), ms);
+    };
+
+    window.addEventListener('shop-toast', onToast);
+    return () => window.removeEventListener('shop-toast', onToast);
+  }, []);
+
+  const icons = { success: '✓', warning: '!', error: '×', info: 'i' };
+
+  return (
+    <div className="toast-stack">
+      {toasts.map((t) => (
+        <div
+          key={t.id}
+          className={`toast toast-${t.type}`}
+          role="status"
+          onClick={() => setToasts((prev) => prev.filter((x) => x.id !== t.id))}
+        >
+          <span className="toast-icon">{icons[t.type] || 'i'}</span>
+          <span className="toast-text">{t.message}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/* ============================================================================
+   ICON NHỎ (SVG)
+============================================================================ */
+
+const Icon = ({ children, size = 18 }) => (
+  <svg viewBox="0 0 24 24" width={size} height={size} fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    {children}
+  </svg>
+);
+
+const IconSearch = () => <Icon><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></Icon>;
+const IconCart = () => <Icon><path d="M3 4h2l2.2 11h10.6L20 8H6.2" /><circle cx="9" cy="19" r="1.4" /><circle cx="17" cy="19" r="1.4" /></Icon>;
+const IconUser = () => <Icon><circle cx="12" cy="8" r="4" /><path d="M4 21c1-4 4.5-6 8-6s7 2 8 6" /></Icon>;
+const IconMenu = () => <Icon><path d="M4 7h16M4 12h16M4 17h10" /></Icon>;
+const IconArrow = () => <Icon size={16}><path d="M5 12h14m-6-6 6 6-6 6" /></Icon>;
+const IconClose = () => <Icon size={16}><path d="m6 6 12 12M18 6 6 18" /></Icon>;
+
+/* ============================================================================
+   TRANG NGƯỜI DÙNG
+============================================================================ */
+
 export default function UserLayout({ currentUser, onLoginSuccess, onUpdateUser, onLogout }) {
   const [page, setPage] = useState('home');
   const [showMegaMenu, setShowMegaMenu] = useState(false);
+  const closeMenuTimer = useRef(null);
 
   const [products, setProducts] = useState([]);
   const [categories, setCategories] = useState([]);
@@ -24,20 +122,43 @@ export default function UserLayout({ currentUser, onLoginSuccess, onUpdateUser, 
     localStorage.setItem('furniture_cart', JSON.stringify(cart));
   }, [cart]);
 
+  // ---------- Tải sản phẩm + danh mục ----------
   const fetchCatalog = () => {
-    Promise.all([API.get('/api/products'), API.get('/api/categories')]).then(([pRes, cRes]) => {
-      if (pRes.data?.success && Array.isArray(pRes.data.data)) {
-        setProducts(pRes.data.data.filter((p) => p.is_active === 1));
-      }
-      if (cRes.data?.success && Array.isArray(cRes.data.data)) {
-        setCategories(cRes.data.data);
-      }
-    });
+    return Promise.all([API.get('/api/products'), API.get('/api/categories')])
+      .then(([pRes, cRes]) => {
+        if (pRes.data?.success && Array.isArray(pRes.data.data)) {
+          setProducts(pRes.data.data.filter((p) => Number(p.is_active) === 1));
+        }
+        if (cRes.data?.success && Array.isArray(cRes.data.data)) {
+          setCategories(cRes.data.data);
+        }
+      })
+      .catch(() => notify('Không tải được danh sách sản phẩm. Vui lòng thử lại!', 'error'));
   };
 
   useEffect(() => {
     fetchCatalog();
   }, []);
+
+  // Cập nhật giá + tồn kho mới nhất cho các món đang nằm trong giỏ
+  // (giỏ hàng lưu trong trình duyệt nên số lượng kho có thể đã cũ)
+  useEffect(() => {
+    if (products.length === 0) return;
+
+    setCart((prev) =>
+      prev.map((it) => {
+        const fresh = products.find((p) => p.id === it.id);
+        if (!fresh) return { ...it, stock_quantity: 0 }; // sản phẩm đã bị ẩn / xóa
+        return {
+          ...it,
+          name: fresh.name,
+          price: fresh.price,
+          thumbnail_url: fresh.thumbnail_url,
+          stock_quantity: fresh.stock_quantity
+        };
+      })
+    );
+  }, [products]);
 
   const rootCategories = categories.filter((c) => !c.parent_id);
 
@@ -49,9 +170,57 @@ export default function UserLayout({ currentUser, onLoginSuccess, onUpdateUser, 
     return arr;
   };
 
+  // ---------- Tìm kiếm (không phân biệt dấu, tìm cả tên, danh mục, mô tả) ----------
+  const searchWords = boDau(searchTerm).split(' ').filter(Boolean);
+
+  const searchResults =
+    searchWords.length === 0
+      ? []
+      : products.filter((p) => {
+          const text = boDau(`${p.name} ${p.category_name || ''} ${p.description || ''}`);
+          return searchWords.every((w) => text.includes(w));
+        });
+
+  const handleSearchChange = (value) => {
+    setSearchTerm(value);
+    setShowMegaMenu(false);
+
+    if (value.trim()) {
+      setPage('search');
+      window.scrollTo(0, 0);
+    } else if (page === 'search') {
+      setPage('home');
+    }
+  };
+
+  const clearSearch = () => {
+    setSearchTerm('');
+    if (page === 'search') setPage('home');
+  };
+
+  // ---------- Điều hướng ----------
+  const goHome = () => {
+    setSearchTerm('');
+    setShowMegaMenu(false);
+    setPage('home');
+    window.scrollTo(0, 0);
+  };
+
+  const openMenu = () => {
+    clearTimeout(closeMenuTimer.current);
+    setShowMegaMenu(true);
+  };
+
+  // Đóng menu chậm 150ms để lỡ tay rời chuột không bị giật
+  const closeMenu = () => {
+    clearTimeout(closeMenuTimer.current);
+    closeMenuTimer.current = setTimeout(() => setShowMegaMenu(false), 150);
+  };
+
   const openCategoryPage = (rootId, subId = 'all') => {
     setActiveRootCatId(rootId);
     setActiveSubCatId(subId);
+    setSearchTerm('');
     setShowMegaMenu(false);
     setPage('category');
     window.scrollTo(0, 0);
@@ -65,203 +234,229 @@ export default function UserLayout({ currentUser, onLoginSuccess, onUpdateUser, 
     window.scrollTo(0, 0);
   };
 
+  // ---------- Giỏ hàng ----------
   const addToCart = (product, qty = 1) => {
-    if (product.stock_quantity <= 0) return alert('Sản phẩm tạm hết hàng!');
+    const stock = Number(product.stock_quantity);
+
+    if (stock <= 0) {
+      return notify(`"${product.name}" đã hết hàng!`, 'error');
+    }
+
+    const inCart = cart.find((it) => it.id === product.id)?.quantity || 0;
+
+    if (inCart >= stock) {
+      return notify(
+        `Bạn đã có ${inCart} "${product.name}" trong giỏ — đã bằng số lượng còn trong kho (${stock}).`,
+        'warning'
+      );
+    }
+
+    const canAdd = Math.min(qty, stock - inCart);
+
     setCart((prev) => {
       const exist = prev.find((it) => it.id === product.id);
       if (exist) {
-        const nextQty = Math.min(exist.quantity + qty, product.stock_quantity);
-        return prev.map((it) => (it.id === product.id ? { ...it, quantity: nextQty } : it));
+        return prev.map((it) => (it.id === product.id ? { ...it, quantity: it.quantity + canAdd } : it));
       }
-      return [...prev, { ...product, quantity: Math.min(qty, product.stock_quantity) }];
+      return [...prev, { ...product, quantity: canAdd }];
     });
-    alert(`Đã thêm "${product.name}" vào giỏ hàng!`);
-  };
 
-  const updateCartQty = (id, delta) => {
-    setCart((prev) =>
-      prev
-        .map((it) => {
-          if (it.id !== id) return it;
-          const next = it.quantity + delta;
-          if (next > it.stock_quantity) return it;
-          return { ...it, quantity: next };
-        })
-        .filter((it) => it.quantity > 0)
-    );
+    if (canAdd < qty) {
+      notify(`Kho chỉ còn ${stock} sản phẩm nên mới thêm được ${canAdd} "${product.name}".`, 'warning');
+    } else {
+      notify(`Đã thêm "${product.name}" vào giỏ hàng.`, 'success');
+    }
   };
 
   const removeFromCart = (id) => setCart((prev) => prev.filter((it) => it.id !== id));
 
+  const updateCartQty = (id, delta) => {
+    const item = cart.find((it) => it.id === id);
+    if (!item) return;
+
+    const next = item.quantity + delta;
+
+    // Tăng quá số lượng trong kho -> báo rõ lý do (trước đây im lặng nên tưởng nút hỏng)
+    if (delta > 0 && next > item.stock_quantity) {
+      return notify(
+        item.stock_quantity <= 0
+          ? `"${item.name}" đã hết hàng, vui lòng xóa khỏi giỏ.`
+          : `"${item.name}" chỉ còn ${item.stock_quantity} sản phẩm trong kho!`,
+        'warning'
+      );
+    }
+
+    if (next <= 0) return removeFromCart(id);
+
+    setCart((prev) => prev.map((it) => (it.id === id ? { ...it, quantity: next } : it)));
+  };
+
+  // Tự bỏ món hết hàng và hạ số lượng về đúng mức còn trong kho
+  const fixCart = () => {
+    setCart((prev) =>
+      prev
+        .filter((it) => it.stock_quantity > 0)
+        .map((it) => ({ ...it, quantity: Math.min(it.quantity, it.stock_quantity) }))
+    );
+    notify('Đã điều chỉnh giỏ hàng theo số lượng còn trong kho.', 'success');
+  };
+
   const totalCartCount = cart.reduce((sum, it) => sum + it.quantity, 0);
   const totalCartPrice = cart.reduce((sum, it) => sum + Number(it.price) * it.quantity, 0);
+  const cartProblems = cart.filter((it) => it.quantity > it.stock_quantity);
+
+  const goCheckout = () => {
+    if (cartProblems.length > 0) {
+      return notify('Giỏ hàng có sản phẩm hết hàng hoặc vượt số lượng trong kho. Vui lòng điều chỉnh!', 'warning');
+    }
+    setPage('checkout');
+    window.scrollTo(0, 0);
+  };
+
+  // Chi tiết sản phẩm luôn lấy bản mới nhất (tồn kho có thể vừa đổi)
+  const detailProduct = selectedProduct
+    ? products.find((p) => p.id === selectedProduct.id) || selectedProduct
+    : null;
 
   return (
-    <div style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column', backgroundColor: '#f8fafc' }}>
-      {/* ================= HEADER NHÀ 2 ĐỨA ================= */}
-      <header
-        style={{ background: '#fff', borderBottom: '1px solid #e2e8f0', position: 'sticky', top: 0, zIndex: 40 }}
-        onMouseLeave={() => setShowMegaMenu(false)}
-      >
-        <div className="container" style={{ height: '70px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '1.5rem' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '1.5rem' }}>
-            {/* Logo Nhà 2 Đứa (không khung viền) */}
-            <div
-              onClick={() => { setPage('home'); setShowMegaMenu(false); }}
-              style={{
-                fontSize: '1.35rem',
-                fontWeight: '800',
-                color: '#0f172a',
-                cursor: 'pointer',
-                whiteSpace: 'nowrap',
-                letterSpacing: '-0.01em'
-              }}
-            >
-              Nhà 2 Đứa
+    <div className="shop">
+      <Toaster />
+
+      {/* ================= HEADER ================= */}
+      <header className="shop-header" onMouseLeave={closeMenu}>
+        <div className="header-main">
+          <div className="container header-row">
+            <div className="header-left">
+              <button className="logo" onClick={goHome}>
+                <span className="logo-name">Nhà 2 Đứa</span>
+                <span className="logo-tag">Nội thất</span>
+              </button>
+
+              <button
+                className={`menu-trigger ${showMegaMenu ? 'is-open' : ''}`}
+                onMouseEnter={openMenu}
+                onClick={openMenu}
+              >
+                <IconMenu /> Danh mục
+              </button>
             </div>
 
-            <button
-              onClick={() => setShowMegaMenu(!showMegaMenu)}
-              onMouseEnter={() => setShowMegaMenu(true)}
-              className="btn btn-outline btn-sm"
-              style={{ fontWeight: '600', gap: '0.45rem' }}
-            >
-              <span>&#9776;</span> Danh mục
-            </button>
-          </div>
-
-          {/* Thanh tìm kiếm */}
-          <div style={{ flex: 1, maxWidth: '460px', position: 'relative' }}>
-            <input
-              type="text"
-              placeholder="Tìm sản phẩm..."
-              value={searchTerm}
-              onChange={(e) => {
-                setSearchTerm(e.target.value);
-                if (page !== 'home' && page !== 'category') setPage('home');
-              }}
-              className="form-control"
-              style={{ paddingLeft: '2.2rem', borderRadius: '8px', background: '#f8fafc' }}
-            />
-            <span style={{ position: 'absolute', left: '0.75rem', top: '50%', transform: 'translateY(-50%)', color: '#64748b', fontSize: '0.9rem' }}>
-              &#128269;
-            </span>
-          </div>
-
-          {/* Giỏ hàng & Tài khoản */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
-            <button
-              onClick={() => { setPage('cart'); setShowMegaMenu(false); }}
-              className="btn btn-outline btn-sm"
-              style={{ position: 'relative', fontWeight: '600' }}
-            >
-              &#128722; Giỏ hàng
-              {totalCartCount > 0 && (
-                <span style={{ background: '#1d4ed8', color: '#fff', borderRadius: '999px', padding: '0.05rem 0.45rem', fontSize: '0.75rem' }}>
-                  {totalCartCount}
-                </span>
+            {/* Thanh tìm kiếm */}
+            <div className="search-box">
+              <span className="search-icon"><IconSearch /></span>
+              <input
+                type="text"
+                placeholder="Tìm sofa, bàn, ghế, tủ..."
+                value={searchTerm}
+                onChange={(e) => handleSearchChange(e.target.value)}
+                onFocus={() => setShowMegaMenu(false)}
+                onKeyDown={(e) => e.key === 'Enter' && e.target.blur()}
+                className="search-input"
+              />
+              {searchTerm && (
+                <button className="search-clear" onClick={clearSearch} aria-label="Xóa tìm kiếm">
+                  <IconClose />
+                </button>
               )}
-            </button>
+            </div>
 
-            {currentUser ? (
-              <button
-                onClick={() => { setPage('profile'); setShowMegaMenu(false); }}
-                className="btn btn-outline btn-sm"
-                style={{ fontWeight: '600' }}
-              >
-                &#128100; {currentUser.full_name}
+            {/* Giỏ hàng & tài khoản */}
+            <div className="header-actions">
+              <button className="icon-btn" onClick={() => { setPage('cart'); setShowMegaMenu(false); window.scrollTo(0, 0); }}>
+                <IconCart />
+                <span className="icon-btn-label">Giỏ hàng</span>
+                {totalCartCount > 0 && <span className="cart-count">{totalCartCount}</span>}
               </button>
-            ) : (
-              <button
-                onClick={() => { setPage('auth'); setShowMegaMenu(false); }}
-                className="btn btn-primary btn-sm"
-              >
-                Đăng nhập
-              </button>
-            )}
+
+              {currentUser ? (
+                <button className="icon-btn" onClick={() => { setPage('profile'); setShowMegaMenu(false); }}>
+                  <IconUser />
+                  <span className="icon-btn-label">{currentUser.full_name}</span>
+                </button>
+              ) : (
+                <button className="btn btn-primary btn-sm" onClick={() => { setPage('auth'); setShowMegaMenu(false); }}>
+                  Đăng nhập
+                </button>
+              )}
+            </div>
           </div>
         </div>
 
-        {/* ================= MEGA MENU PHONG CÁCH NHÀ XINH ================= */}
+        {/* ================= MEGA MENU DANH MỤC ================= */}
         {showMegaMenu && (
-          <div className="mega-menu-panel">
-            <div className="container mega-menu-layout">
-              <div className="mega-menu-columns">
-                {rootCategories.map((root) => {
-                  const children = categories.filter((c) => Number(c.parent_id) === Number(root.id));
-                  return (
-                    <div key={root.id} className="mega-cat-group">
-                      <div
-                        onClick={() => openCategoryPage(root.id, 'all')}
-                        className="mega-cat-parent"
-                        title={`Xem tất cả ${root.name}`}
-                      >
-                        {root.name}
-                      </div>
-                      <ul style={{ listStyle: 'none' }}>
-                        {children.map((sub) => (
-                          <li
-                            key={sub.id}
-                            onClick={() => openCategoryPage(root.id, sub.id)}
-                            className="mega-cat-item"
-                          >
-                            {sub.name}
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  );
-                })}
-              </div>
+          <>
+            <div className="mega-backdrop" onMouseEnter={closeMenu} onClick={() => setShowMegaMenu(false)} />
 
-              <div style={{ borderLeft: '1px solid #e2e8f0', paddingLeft: '1.75rem' }}>
-                <div style={{ borderRadius: '8px', overflow: 'hidden', marginBottom: '0.85rem', background: '#f1f5f9', height: '140px' }}>
-                  <img
-                    src="https://images.unsplash.com/photo-1555041469-a586c61ea9bc?w=500"
-                    alt="Bộ sưu tập Nhà 2 Đứa"
-                    style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-                  />
+            <div className="mega-menu-panel" onMouseEnter={openMenu}>
+              <div className="container mega-menu-layout">
+                <div className="mega-menu-columns">
+                  {rootCategories.map((root) => {
+                    const children = categories.filter((c) => Number(c.parent_id) === Number(root.id));
+                    return (
+                      <div key={root.id} className="mega-cat-group">
+                        <button className="mega-cat-parent" onClick={() => openCategoryPage(root.id, 'all')}>
+                          {root.name}
+                        </button>
+                        <ul>
+                          {children.map((sub) => (
+                            <li key={sub.id}>
+                              <button className="mega-cat-item" onClick={() => openCategoryPage(root.id, sub.id)}>
+                                {sub.name}
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    );
+                  })}
                 </div>
-                <div style={{ fontWeight: '700', fontSize: '0.92rem', color: '#0f172a', marginBottom: '0.35rem' }}>
-                  Nội thất đẹp cho không gian sống
+
+                <div className="mega-promo" style={{ backgroundImage: `linear-gradient(180deg, rgba(43,33,24,0) 35%, rgba(43,33,24,0.82)), url(${HERO_IMG})` }}>
+                  <div className="mega-promo-text">
+                    <strong>Bộ sưu tập mới</strong>
+                    <span>Nội thất đẹp cho không gian sống</span>
+                    <button
+                      className="promo-link"
+                      onClick={() => {
+                        setShowMegaMenu(false);
+                        setPage('home');
+                        setTimeout(() => document.getElementById('product-section')?.scrollIntoView({ behavior: 'smooth' }), 100);
+                      }}
+                    >
+                      Khám phá ngay <IconArrow />
+                    </button>
+                  </div>
                 </div>
-                <p style={{ fontSize: '0.82rem', color: '#64748b', marginBottom: '0.9rem' }}>
-                  Khám phá bộ sưu tập mới nhất từ Nhà 2 Đứa
-                </p>
-                <button
-                  onClick={() => {
-                    setShowMegaMenu(false);
-                    setPage('home');
-                    setTimeout(() => document.getElementById('product-section')?.scrollIntoView({ behavior: 'smooth' }), 100);
-                  }}
-                  style={{
-                    background: '#0f172a',
-                    color: '#fff',
-                    border: 'none',
-                    borderRadius: '999px',
-                    padding: '0.5rem 1.25rem',
-                    fontSize: '0.82rem',
-                    fontWeight: '600',
-                    cursor: 'pointer'
-                  }}
-                >
-                  Xem ngay
-                </button>
               </div>
             </div>
-          </div>
+          </>
         )}
       </header>
 
       {/* ================= NỘI DUNG CÁC TRANG ================= */}
-      <div style={{ flex: 1 }}>
+      <main className="shop-main">
         {page === 'home' && (
           <HomeView
-            products={sortProducts(products.filter((p) => p.name.toLowerCase().includes(searchTerm.toLowerCase())))}
+            allProducts={products}
+            products={sortProducts(products)}
+            categories={categories}
             rootCategories={rootCategories}
             sortBy={sortBy}
             setSortBy={setSortBy}
             onSelectRootCategory={(id) => openCategoryPage(id, 'all')}
+            onOpenDetail={openProductDetail}
+            onAddToCart={addToCart}
+          />
+        )}
+
+        {page === 'search' && (
+          <SearchView
+            term={searchTerm}
+            results={sortProducts(searchResults)}
+            sortBy={sortBy}
+            setSortBy={setSortBy}
+            onGoHome={goHome}
+            onClear={clearSearch}
             onOpenDetail={openProductDetail}
             onAddToCart={addToCart}
           />
@@ -277,19 +472,19 @@ export default function UserLayout({ currentUser, onLoginSuccess, onUpdateUser, 
             sortBy={sortBy}
             setSortBy={setSortBy}
             sortProducts={sortProducts}
-            onGoHome={() => setPage('home')}
+            onGoHome={goHome}
             onOpenDetail={openProductDetail}
             onAddToCart={addToCart}
           />
         )}
 
-        {page === 'product-detail' && selectedProduct && (
+        {page === 'product-detail' && detailProduct && (
           <ProductDetailView
-            product={selectedProduct}
+            product={detailProduct}
             categories={categories}
             qty={detailQty}
             setQty={setDetailQty}
-            onGoHome={() => setPage('home')}
+            onGoHome={goHome}
             onGoCategory={openCategoryPage}
             onAddToCart={addToCart}
           />
@@ -300,10 +495,12 @@ export default function UserLayout({ currentUser, onLoginSuccess, onUpdateUser, 
             cart={cart}
             totalCartCount={totalCartCount}
             totalCartPrice={totalCartPrice}
+            hasProblem={cartProblems.length > 0}
             onUpdateQty={updateCartQty}
             onRemove={removeFromCart}
-            onGoCheckout={() => setPage('checkout')}
-            onContinueShopping={() => setPage('home')}
+            onFixCart={fixCart}
+            onGoCheckout={goCheckout}
+            onContinueShopping={goHome}
           />
         )}
 
@@ -316,6 +513,10 @@ export default function UserLayout({ currentUser, onLoginSuccess, onUpdateUser, 
               setCart([]);
               fetchCatalog();
               setPage(currentUser ? 'orders' : 'home');
+            }}
+            onStockError={() => {
+              fetchCatalog();
+              setPage('cart');
             }}
             onRequireLogin={() => setPage('auth')}
           />
@@ -334,6 +535,7 @@ export default function UserLayout({ currentUser, onLoginSuccess, onUpdateUser, 
           <MyOrdersView
             currentUser={currentUser}
             onRequireLogin={() => setPage('auth')}
+            onOrdersChanged={fetchCatalog}
           />
         )}
 
@@ -348,37 +550,37 @@ export default function UserLayout({ currentUser, onLoginSuccess, onUpdateUser, 
             }}
           />
         )}
-      </div>
+      </main>
 
-      {/* ================= FOOTER NHÀ 2 ĐỨA ================= */}
-      <footer style={{ background: '#fff', borderTop: '1px solid #e2e8f0', marginTop: '4rem', paddingTop: '3rem' }}>
-        <div className="container" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '2rem', paddingBottom: '2.5rem' }}>
+      {/* ================= FOOTER ================= */}
+      <footer className="shop-footer">
+        <div className="container footer-grid">
           <div>
-            <div style={{ fontWeight: '800', fontSize: '1.15rem', marginBottom: '0.75rem' }}>Nhà 2 Đứa</div>
-            <p style={{ fontSize: '0.88rem', color: '#64748b' }}>Nội thất cho không gian sống của bạn.</p>
+            <div className="footer-logo">Nhà 2 Đứa</div>
+            <p>Nội thất cho không gian sống của bạn.</p>
           </div>
 
           <div>
-            <div style={{ fontWeight: '700', fontSize: '0.92rem', marginBottom: '0.75rem' }}>Danh mục</div>
-            <ul style={{ listStyle: 'none', display: 'flex', flexDirection: 'column', gap: '0.45rem', fontSize: '0.88rem', color: '#475569' }}>
+            <h4>Danh mục</h4>
+            <ul>
               {rootCategories.map((c) => (
-                <li key={c.id} onClick={() => openCategoryPage(c.id, 'all')} style={{ cursor: 'pointer' }}>{c.name}</li>
+                <li key={c.id}><button className="link-btn" onClick={() => openCategoryPage(c.id, 'all')}>{c.name}</button></li>
               ))}
             </ul>
           </div>
 
           <div>
-            <div style={{ fontWeight: '700', fontSize: '0.92rem', marginBottom: '0.75rem' }}>Tài khoản</div>
-            <ul style={{ listStyle: 'none', display: 'flex', flexDirection: 'column', gap: '0.45rem', fontSize: '0.88rem', color: '#475569' }}>
-              <li onClick={() => setPage('cart')} style={{ cursor: 'pointer' }}>Giỏ hàng</li>
-              <li onClick={() => setPage(currentUser ? 'orders' : 'auth')} style={{ cursor: 'pointer' }}>Đơn hàng của tôi</li>
-              <li onClick={() => setPage(currentUser ? 'profile' : 'auth')} style={{ cursor: 'pointer' }}>Thông tin tài khoản</li>
+            <h4>Tài khoản</h4>
+            <ul>
+              <li><button className="link-btn" onClick={() => setPage('cart')}>Giỏ hàng</button></li>
+              <li><button className="link-btn" onClick={() => setPage(currentUser ? 'orders' : 'auth')}>Đơn hàng của tôi</button></li>
+              <li><button className="link-btn" onClick={() => setPage(currentUser ? 'profile' : 'auth')}>Thông tin tài khoản</button></li>
             </ul>
           </div>
 
           <div>
-            <div style={{ fontWeight: '700', fontSize: '0.92rem', marginBottom: '0.75rem' }}>Liên hệ</div>
-            <ul style={{ listStyle: 'none', display: 'flex', flexDirection: 'column', gap: '0.45rem', fontSize: '0.88rem', color: '#475569' }}>
+            <h4>Liên hệ</h4>
+            <ul>
               <li>180 Cao Lỗ, Phường 4, Quận 8, TP.HCM</li>
               <li>0901 234 567</li>
               <li>contact@nha2dua.vn</li>
@@ -386,8 +588,8 @@ export default function UserLayout({ currentUser, onLoginSuccess, onUpdateUser, 
           </div>
         </div>
 
-        <div style={{ borderTop: '1px solid #f1f5f9', padding: '1.25rem', textAlign: 'center', fontSize: '0.82rem', color: '#64748b' }}>
-          © 2026 Nhà 2 Đứa — Thanh toán khi nhận hàng (COD)
+        <div className="footer-bottom">
+          © 2026 Nhà 2 Đứa — Thanh toán khi nhận hàng (COD) hoặc chuyển khoản
         </div>
       </footer>
     </div>
@@ -397,73 +599,68 @@ export default function UserLayout({ currentUser, onLoginSuccess, onUpdateUser, 
 /* ============================================================================
    1. TRANG CHỦ
 ============================================================================ */
-function HomeView({ products, rootCategories, sortBy, setSortBy, onSelectRootCategory, onOpenDetail, onAddToCart }) {
+
+function HomeView({ allProducts, products, categories, rootCategories, sortBy, setSortBy, onSelectRootCategory, onOpenDetail, onAddToCart }) {
+  // Đếm số sản phẩm của 1 danh mục gốc (tính cả danh mục con)
+  const countProducts = (root) => {
+    const ids = [root.id, ...categories.filter((c) => Number(c.parent_id) === Number(root.id)).map((c) => c.id)].map(Number);
+    return allProducts.filter((p) => ids.includes(Number(p.category_id))).length;
+  };
+
+  const scrollTo = (id) => document.getElementById(id)?.scrollIntoView({ behavior: 'smooth' });
+
   return (
     <div>
-      <section style={{ background: '#1e3a8a', color: '#fff', padding: '3.5rem 0' }}>
-        <div className="container" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', alignItems: 'center', gap: '2.5rem' }}>
-          <div>
-            <h1 style={{ fontSize: '2.4rem', fontWeight: '800', lineHeight: '1.2', marginBottom: '1rem' }}>
-              Nội thất cho không gian sống của bạn
+      <section className="hero">
+        <div className="container hero-grid">
+          <div className="hero-text">
+            <span className="eyebrow">Nội thất Nhà 2 Đứa</span>
+            <h1 className="hero-title">
+              Làm cho <em>mái nhà</em> của bạn ấm hơn mỗi ngày
             </h1>
-            <p style={{ color: '#dbeafe', fontSize: '1.05rem', marginBottom: '1.75rem', maxWidth: '460px' }}>
-              Sofa, bàn, ghế, tủ, kệ — chọn theo danh mục và đặt hàng thanh toán khi nhận tại Nhà 2 Đứa.
+            <p className="hero-desc">
+              Sofa, bàn, ghế, tủ, kệ — chọn theo danh mục, đặt hàng thanh toán khi nhận hoặc chuyển khoản.
             </p>
-            <a href="#product-section" className="btn" style={{ background: '#fff', color: '#1e3a8a', fontWeight: '700', padding: '0.7rem 1.5rem' }}>
-              Xem sản phẩm
-            </a>
+
+            <div className="hero-actions">
+              <button className="btn btn-primary btn-lg" onClick={() => scrollTo('product-section')}>Xem sản phẩm</button>
+              <button className="btn btn-ghost btn-lg" onClick={() => scrollTo('category-section')}>Mua theo danh mục</button>
+            </div>
+
+            <ul className="hero-perks">
+              <li>Giao hàng tận nơi</li>
+              <li>Phí ship tính theo khoảng cách</li>
+              <li>COD hoặc chuyển khoản</li>
+            </ul>
           </div>
 
-          <div style={{ display: 'flex', justifyContent: 'center' }}>
-            <svg viewBox="0 0 380 210" style={{ width: '100%', maxWidth: '380px', height: 'auto' }}>
-              <polygon points="315,20 345,20 355,65 305,65" fill="#dbeafe" />
-              <rect x="328" y="65" width="4" height="118" fill="#93c5fd" />
-              <ellipse cx="330" cy="183" rx="24" ry="6" fill="#60a5fa" />
-              <rect x="35" y="68" width="230" height="58" rx="18" fill="#bfdbfe" />
-              <rect x="18" y="96" width="34" height="68" rx="14" fill="#93c5fd" />
-              <rect x="248" y="96" width="34" height="68" rx="14" fill="#93c5fd" />
-              <rect x="52" y="114" width="96" height="34" rx="10" fill="#dbeafe" />
-              <rect x="152" y="114" width="96" height="34" rx="10" fill="#dbeafe" />
-              <rect x="48" y="146" width="204" height="18" rx="6" fill="#93c5fd" />
-              <rect x="34" y="164" width="6" height="22" rx="3" fill="#60a5fa" />
-              <rect x="260" y="164" width="6" height="22" rx="3" fill="#60a5fa" />
-            </svg>
+          <div className="hero-visual">
+            <div className="hero-photo" style={{ backgroundImage: `url(${HERO_IMG}), linear-gradient(135deg, #dcc7ad, #b98f6a)` }} />
+            <div className="hero-card">
+              <strong>{allProducts.length} sản phẩm</strong>
+              <span>cho phòng khách, phòng ngủ, bếp và văn phòng</span>
+            </div>
           </div>
         </div>
       </section>
 
-      <section className="container" style={{ marginTop: '2.5rem' }}>
-        <h2 style={{ fontSize: '1.25rem', fontWeight: '700', marginBottom: '1rem' }}>Mua theo danh mục</h2>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '1rem' }}>
+      <section id="category-section" className="container section">
+        <h2 className="section-title">Mua theo danh mục</h2>
+        <div className="cat-grid">
           {rootCategories.map((cat) => (
-            <div
-              key={cat.id}
-              onClick={() => onSelectRootCategory(cat.id)}
-              style={{
-                background: '#fff',
-                border: '1px solid #e2e8f0',
-                borderRadius: '10px',
-                padding: '1.25rem',
-                textAlign: 'center',
-                fontWeight: '700',
-                cursor: 'pointer',
-                boxShadow: '0 1px 2px rgba(0,0,0,0.03)'
-              }}
-            >
-              {cat.name}
-            </div>
+            <button key={cat.id} className="cat-card" onClick={() => onSelectRootCategory(cat.id)}>
+              <span className="cat-name">{cat.name}</span>
+              <span className="cat-count">{countProducts(cat)} sản phẩm</span>
+              <span className="cat-arrow"><IconArrow /></span>
+            </button>
           ))}
         </div>
       </section>
 
-      <section id="product-section" className="container" style={{ marginTop: '3rem' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.25rem' }}>
-          <h2 style={{ fontSize: '1.25rem', fontWeight: '700' }}>Sản phẩm</h2>
-          <select value={sortBy} onChange={(e) => setSortBy(e.target.value)} className="form-control" style={{ width: 'auto' }}>
-            <option value="price-asc">Giá: thấp &rarr; cao</option>
-            <option value="price-desc">Giá: cao &rarr; thấp</option>
-            <option value="newest">Mới nhất</option>
-          </select>
+      <section id="product-section" className="container section">
+        <div className="section-head">
+          <h2 className="section-title">Tất cả sản phẩm</h2>
+          <SortSelect sortBy={sortBy} setSortBy={setSortBy} />
         </div>
 
         <ProductGrid products={products} onOpenDetail={onOpenDetail} onAddToCart={onAddToCart} />
@@ -472,52 +669,100 @@ function HomeView({ products, rootCategories, sortBy, setSortBy, onSelectRootCat
   );
 }
 
-function ProductGrid({ products, onOpenDetail, onAddToCart }) {
-  if (products.length === 0) {
-    return <div className="card" style={{ textAlign: 'center', color: '#64748b', padding: '3rem' }}>Không có sản phẩm nào phù hợp.</div>;
-  }
-
+function SortSelect({ sortBy, setSortBy }) {
   return (
-    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: '1.5rem' }}>
-      {products.map((p) => (
-        <div
-          key={p.id}
-          style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: '10px', overflow: 'hidden', display: 'flex', flexDirection: 'column', boxShadow: '0 1px 3px rgba(0,0,0,0.04)' }}
-        >
-          <div
-            onClick={() => onOpenDetail(p)}
-            style={{ height: '210px', background: '#f1f5f9', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', overflow: 'hidden' }}
-          >
-            {p.thumbnail_url ? (
-              <img src={p.thumbnail_url} alt={p.name} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-            ) : (
-              <span style={{ color: '#94a3b8', fontSize: '0.88rem' }}>Ảnh sản phẩm</span>
-            )}
-          </div>
+    <select value={sortBy} onChange={(e) => setSortBy(e.target.value)} className="form-control sort-select">
+      <option value="price-asc">Giá: thấp → cao</option>
+      <option value="price-desc">Giá: cao → thấp</option>
+      <option value="newest">Mới nhất</option>
+    </select>
+  );
+}
 
-          <div style={{ padding: '1.25rem', flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
-            <div>
-              <div style={{ fontSize: '0.78rem', color: '#2563eb', fontWeight: '600', marginBottom: '0.25rem' }}>{p.category_name}</div>
-              <h3 onClick={() => onOpenDetail(p)} style={{ fontSize: '1rem', fontWeight: '700', color: '#0f172a', marginBottom: '0.5rem', cursor: 'pointer' }}>
-                {p.name}
-              </h3>
-              <div style={{ fontSize: '1.1rem', fontWeight: '800', color: '#0f172a', marginBottom: '1rem' }}>
-                {Number(p.price).toLocaleString('vi-VN')} ₫
-              </div>
-            </div>
+/* ============================================================================
+   KẾT QUẢ TÌM KIẾM
+============================================================================ */
 
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem' }}>
-              <button onClick={() => onAddToCart(p, 1)} className="btn btn-primary btn-sm" style={{ flex: 1 }}>
-                Thêm vào giỏ
-              </button>
-              <span style={{ fontSize: '0.82rem', color: '#64748b', whiteSpace: 'nowrap' }}>Còn {p.stock_quantity}</span>
-            </div>
-          </div>
+function SearchView({ term, results, sortBy, setSortBy, onGoHome, onClear, onOpenDetail, onAddToCart }) {
+  return (
+    <div className="container section">
+      <div className="breadcrumb">
+        <button className="link-btn" onClick={onGoHome}>Trang chủ</button> / <strong>Tìm kiếm</strong>
+      </div>
+
+      <div className="section-head">
+        <div>
+          <h1 className="page-title">Kết quả cho “{term.trim()}”</h1>
+          <p className="muted">{results.length} sản phẩm phù hợp</p>
         </div>
-      ))}
+        <div className="head-actions">
+          <button className="btn btn-outline btn-sm" onClick={onClear}>Xóa tìm kiếm</button>
+          <SortSelect sortBy={sortBy} setSortBy={setSortBy} />
+        </div>
+      </div>
+
+      <ProductGrid
+        products={results}
+        onOpenDetail={onOpenDetail}
+        onAddToCart={onAddToCart}
+        emptyText={`Không tìm thấy sản phẩm nào cho “${term.trim()}”. Thử từ khóa khác như ghế, bàn, sofa...`}
+      />
     </div>
   );
 }
+
+/* ============================================================================
+   LƯỚI SẢN PHẨM
+============================================================================ */
+
+function ProductGrid({ products, onOpenDetail, onAddToCart, emptyText = 'Không có sản phẩm nào phù hợp.' }) {
+  if (products.length === 0) {
+    return <div className="card empty-card">{emptyText}</div>;
+  }
+
+  return (
+    <div className="product-grid">
+      {products.map((p) => {
+        const stock = Number(p.stock_quantity);
+        const out = stock <= 0;
+
+        return (
+          <article key={p.id} className={`product-card ${out ? 'is-out' : ''}`}>
+            <div className="product-thumb" onClick={() => onOpenDetail(p)}>
+              {p.thumbnail_url ? (
+                <img src={p.thumbnail_url} alt={p.name} />
+              ) : (
+                <span className="thumb-empty">Ảnh sản phẩm</span>
+              )}
+              {out && <span className="ribbon-out">Hết hàng</span>}
+            </div>
+
+            <div className="product-body">
+              <div className="product-cat">{p.category_name}</div>
+              <h3 className="product-name" onClick={() => onOpenDetail(p)}>{p.name}</h3>
+              <div className="product-price">{formatPrice(p.price)}</div>
+
+              <div className="product-actions">
+                <button className="btn btn-primary btn-sm" disabled={out} onClick={() => onAddToCart(p, 1)}>
+                  {out ? 'Hết hàng' : 'Thêm vào giỏ'}
+                </button>
+                {!out && (
+                  <span className={`stock-text ${stock <= LOW_STOCK ? 'is-low' : ''}`}>
+                    {stock <= LOW_STOCK ? `Chỉ còn ${stock}` : `Còn ${stock}`}
+                  </span>
+                )}
+              </div>
+            </div>
+          </article>
+        );
+      })}
+    </div>
+  );
+}
+
+/* ============================================================================
+   TRANG DANH MỤC
+============================================================================ */
 
 function CategoryView({ categories, products, activeRootCatId, activeSubCatId, setActiveSubCatId, sortBy, setSortBy, sortProducts, onGoHome, onOpenDetail, onAddToCart }) {
   const rootCat = categories.find((c) => Number(c.id) === Number(activeRootCatId));
@@ -530,30 +775,26 @@ function CategoryView({ categories, products, activeRootCatId, activeSubCatId, s
   });
 
   return (
-    <div className="container" style={{ marginTop: '2rem' }}>
-      <div style={{ fontSize: '0.85rem', color: '#64748b', marginBottom: '1rem' }}>
-        <span onClick={onGoHome} style={{ cursor: 'pointer', color: '#1d4ed8' }}>Trang chủ</span> / <strong>{rootCat?.name || 'Danh mục'}</strong>
+    <div className="container section">
+      <div className="breadcrumb">
+        <button className="link-btn" onClick={onGoHome}>Trang chủ</button> / <strong>{rootCat?.name || 'Danh mục'}</strong>
       </div>
 
-      <h1 style={{ fontSize: '1.75rem', fontWeight: '800', marginBottom: '1.25rem' }}>{rootCat?.name}</h1>
+      <h1 className="page-title">{rootCat?.name}</h1>
 
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem', marginBottom: '1.5rem' }}>
-        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-          <button onClick={() => setActiveSubCatId('all')} className={`btn btn-sm ${activeSubCatId === 'all' ? 'btn-primary' : 'btn-outline'}`}>
+      <div className="section-head">
+        <div className="chip-row">
+          <button onClick={() => setActiveSubCatId('all')} className={`chip ${activeSubCatId === 'all' ? 'is-active' : ''}`}>
             Tất cả
           </button>
           {subCategories.map((sub) => (
-            <button key={sub.id} onClick={() => setActiveSubCatId(sub.id)} className={`btn btn-sm ${Number(activeSubCatId) === Number(sub.id) ? 'btn-primary' : 'btn-outline'}`}>
+            <button key={sub.id} onClick={() => setActiveSubCatId(sub.id)} className={`chip ${Number(activeSubCatId) === Number(sub.id) ? 'is-active' : ''}`}>
               {sub.name}
             </button>
           ))}
         </div>
 
-        <select value={sortBy} onChange={(e) => setSortBy(e.target.value)} className="form-control" style={{ width: 'auto' }}>
-          <option value="price-asc">Giá: thấp &rarr; cao</option>
-          <option value="price-desc">Giá: cao &rarr; thấp</option>
-          <option value="newest">Mới nhất</option>
-        </select>
+        <SortSelect sortBy={sortBy} setSortBy={setSortBy} />
       </div>
 
       <ProductGrid products={sortProducts(filtered)} onOpenDetail={onOpenDetail} onAddToCart={onAddToCart} />
@@ -561,43 +802,64 @@ function CategoryView({ categories, products, activeRootCatId, activeSubCatId, s
   );
 }
 
+/* ============================================================================
+   CHI TIẾT SẢN PHẨM
+============================================================================ */
+
 function ProductDetailView({ product, categories, qty, setQty, onGoHome, onGoCategory, onAddToCart }) {
   const cat = categories.find((c) => Number(c.id) === Number(product.category_id));
   const parentCat = cat?.parent_id ? categories.find((c) => Number(c.id) === Number(cat.parent_id)) : null;
 
+  const stock = Number(product.stock_quantity);
+  const out = stock <= 0;
+
+  const increase = () => {
+    if (qty >= stock) return notify(`Kho chỉ còn ${stock} sản phẩm!`, 'warning');
+    setQty(qty + 1);
+  };
+
   return (
-    <div className="container" style={{ marginTop: '2rem' }}>
-      <div style={{ fontSize: '0.85rem', color: '#64748b', marginBottom: '1.5rem' }}>
-        <span onClick={onGoHome} style={{ cursor: 'pointer', color: '#1d4ed8' }}>Trang chủ</span>
-        {parentCat && (<>{' / '}<span onClick={() => onGoCategory(parentCat.id, 'all')} style={{ cursor: 'pointer', color: '#1d4ed8' }}>{parentCat.name}</span></>)}
-        {cat && (<>{' / '}<span onClick={() => onGoCategory(parentCat ? parentCat.id : cat.id, cat.id)} style={{ cursor: 'pointer', color: '#1d4ed8' }}>{cat.name}</span></>)}
+    <div className="container section">
+      <div className="breadcrumb">
+        <button className="link-btn" onClick={onGoHome}>Trang chủ</button>
+        {parentCat && (<>{' / '}<button className="link-btn" onClick={() => onGoCategory(parentCat.id, 'all')}>{parentCat.name}</button></>)}
+        {cat && (<>{' / '}<button className="link-btn" onClick={() => onGoCategory(parentCat ? parentCat.id : cat.id, cat.id)}>{cat.name}</button></>)}
         {' / '}<strong>{product.name}</strong>
       </div>
 
-      <div className="card" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '2.5rem', padding: '2rem' }}>
-        <div style={{ background: '#f1f5f9', borderRadius: '10px', minHeight: '340px', display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden' }}>
-          {product.thumbnail_url ? <img src={product.thumbnail_url} alt={product.name} style={{ width: '100%', height: '100%', maxHeight: '420px', objectFit: 'cover' }} /> : <span style={{ color: '#94a3b8' }}>Ảnh sản phẩm</span>}
+      <div className="card detail-card">
+        <div className="detail-photo">
+          {product.thumbnail_url ? <img src={product.thumbnail_url} alt={product.name} /> : <span className="thumb-empty">Ảnh sản phẩm</span>}
+          {out && <span className="ribbon-out">Hết hàng</span>}
         </div>
 
-        <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
-          <div style={{ fontSize: '0.85rem', fontWeight: '600', color: '#2563eb', marginBottom: '0.4rem' }}>{product.category_name}</div>
-          <h1 style={{ fontSize: '1.75rem', fontWeight: '800', marginBottom: '0.75rem' }}>{product.name}</h1>
-          <div style={{ fontSize: '1.6rem', fontWeight: '800', color: '#1d4ed8', marginBottom: '0.75rem' }}>{Number(product.price).toLocaleString('vi-VN')} ₫</div>
-          <div style={{ marginBottom: '1.25rem' }}><span className="badge badge-success">Còn hàng: {product.stock_quantity} sản phẩm</span></div>
-          <p style={{ color: '#475569', marginBottom: '1.75rem', lineHeight: '1.6' }}>{product.description || 'Thiết kế hiện đại, chất liệu bền bỉ, phù hợp mọi không gian nội thất.'}</p>
+        <div className="detail-info">
+          <div className="product-cat">{product.category_name}</div>
+          <h1 className="detail-title">{product.name}</h1>
+          <div className="detail-price">{formatPrice(product.price)}</div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginBottom: '1.5rem' }}>
-            <span style={{ fontWeight: '600', fontSize: '0.9rem' }}>Số lượng</span>
-            <div style={{ display: 'inline-flex', alignItems: 'center', border: '1px solid #cbd5e1', borderRadius: '6px' }}>
-              <button onClick={() => setQty(Math.max(1, qty - 1))} style={{ padding: '0.4rem 0.85rem', background: 'none', border: 'none', cursor: 'pointer', fontWeight: 'bold' }}>-</button>
-              <span style={{ padding: '0 0.75rem', fontWeight: '600' }}>{qty}</span>
-              <button onClick={() => setQty(Math.min(product.stock_quantity, qty + 1))} style={{ padding: '0.4rem 0.85rem', background: 'none', border: 'none', cursor: 'pointer', fontWeight: 'bold' }}>+</button>
-            </div>
-            <span style={{ fontSize: '0.85rem', color: '#64748b' }}>Tối đa {product.stock_quantity}</span>
+          <div style={{ marginBottom: '1.25rem' }}>
+            {out && <span className="stock-badge stock-out">Hết hàng</span>}
+            {!out && stock <= LOW_STOCK && <span className="stock-badge stock-low">Sắp hết hàng — chỉ còn {stock} sản phẩm</span>}
+            {!out && stock > LOW_STOCK && <span className="stock-badge stock-ok">Còn hàng: {stock} sản phẩm</span>}
           </div>
 
-          <button onClick={() => onAddToCart(product, qty)} className="btn btn-primary" style={{ padding: '0.8rem 1.5rem', fontSize: '1rem' }}>
-            Thêm vào giỏ
+          <p className="detail-desc">{product.description || 'Thiết kế hiện đại, chất liệu bền bỉ, phù hợp mọi không gian nội thất.'}</p>
+
+          {!out && (
+            <div className="qty-row">
+              <span className="qty-label">Số lượng</span>
+              <div className="qty-box">
+                <button onClick={() => setQty(Math.max(1, qty - 1))}>−</button>
+                <span>{qty}</span>
+                <button onClick={increase}>+</button>
+              </div>
+              <span className="muted">Tối đa {stock}</span>
+            </div>
+          )}
+
+          <button onClick={() => onAddToCart(product, qty)} disabled={out} className="btn btn-primary btn-lg">
+            {out ? 'Tạm hết hàng' : 'Thêm vào giỏ'}
           </button>
         </div>
       </div>
@@ -605,51 +867,82 @@ function ProductDetailView({ product, categories, qty, setQty, onGoHome, onGoCat
   );
 }
 
-function CartView({ cart, totalCartCount, totalCartPrice, onUpdateQty, onRemove, onGoCheckout, onContinueShopping }) {
+/* ============================================================================
+   GIỎ HÀNG
+============================================================================ */
+
+function CartView({ cart, totalCartCount, totalCartPrice, hasProblem, onUpdateQty, onRemove, onFixCart, onGoCheckout, onContinueShopping }) {
   return (
-    <div className="container" style={{ marginTop: '2rem' }}>
-      <h1 style={{ fontSize: '1.6rem', fontWeight: '800', marginBottom: '1.5rem' }}>Giỏ hàng</h1>
+    <div className="container section">
+      <h1 className="page-title">Giỏ hàng</h1>
+
       {cart.length === 0 ? (
-        <div className="card" style={{ textAlign: 'center', padding: '3rem' }}>
-          <p style={{ color: '#64748b', marginBottom: '1rem' }}>Giỏ hàng của bạn hiện đang trống.</p>
+        <div className="card empty-card">
+          <p style={{ marginBottom: '1rem' }}>Giỏ hàng của bạn hiện đang trống.</p>
           <button onClick={onContinueShopping} className="btn btn-primary">Tiếp tục mua sắm</button>
         </div>
       ) : (
-        <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '1.5rem', alignItems: 'start' }}>
-          <div className="card" style={{ padding: '0.5rem 1.5rem' }}>
-            {cart.map((item) => (
-              <div key={item.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '1rem', padding: '1.25rem 0', borderBottom: '1px solid #f1f5f9' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', flex: 1 }}>
-                  <div style={{ width: '68px', height: '68px', background: '#f1f5f9', borderRadius: '8px', overflow: 'hidden', flexShrink: 0 }}>
-                    {item.thumbnail_url && <img src={item.thumbnail_url} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />}
+        <div className="cart-layout">
+          <div className="card cart-list">
+            {cart.map((item) => {
+              const out = item.stock_quantity <= 0;
+              const over = !out && item.quantity > item.stock_quantity;
+
+              return (
+                <div key={item.id} className="cart-item">
+                  <div className="cart-item-main">
+                    <div className="cart-thumb">
+                      {item.thumbnail_url && <img src={item.thumbnail_url} alt="" />}
+                    </div>
+                    <div>
+                      <div className="cart-name">{item.name}</div>
+                      <div className="muted">{formatPrice(item.price)}</div>
+
+                      {out && <div className="cart-warn is-error">Sản phẩm đã hết hàng — vui lòng xóa khỏi giỏ.</div>}
+                      {over && <div className="cart-warn">Kho chỉ còn {item.stock_quantity} sản phẩm — vui lòng giảm số lượng.</div>}
+                      {!out && !over && item.stock_quantity <= LOW_STOCK && (
+                        <div className="cart-warn is-soft">Sắp hết hàng, chỉ còn {item.stock_quantity}.</div>
+                      )}
+                    </div>
                   </div>
-                  <div>
-                    <div style={{ fontWeight: '700', marginBottom: '0.25rem' }}>{item.name}</div>
-                    <div style={{ fontSize: '0.88rem', color: '#64748b' }}>{Number(item.price).toLocaleString('vi-VN')} ₫</div>
+
+                  <div className="qty-box is-round">
+                    <button onClick={() => onUpdateQty(item.id, -1)}>−</button>
+                    <span>{item.quantity}</span>
+                    <button onClick={() => onUpdateQty(item.id, 1)}>+</button>
                   </div>
+
+                  <div className="cart-line-total">{formatPrice(Number(item.price) * item.quantity)}</div>
+                  <button className="link-btn" onClick={() => onRemove(item.id)}>Xóa</button>
                 </div>
-                <div style={{ display: 'inline-flex', alignItems: 'center', border: '1px solid #cbd5e1', borderRadius: '999px' }}>
-                  <button onClick={() => onUpdateQty(item.id, -1)} style={{ padding: '0.3rem 0.75rem', background: 'none', border: 'none', cursor: 'pointer' }}>-</button>
-                  <span style={{ padding: '0 0.5rem', fontWeight: '600', fontSize: '0.9rem' }}>{item.quantity}</span>
-                  <button onClick={() => onUpdateQty(item.id, 1)} style={{ padding: '0.3rem 0.75rem', background: 'none', border: 'none', cursor: 'pointer' }}>+</button>
-                </div>
-                <div style={{ fontWeight: '700', minWidth: '110px', textAlign: 'right' }}>{(Number(item.price) * item.quantity).toLocaleString('vi-VN')} ₫</div>
-                <button onClick={() => onRemove(item.id)} style={{ background: 'none', border: 'none', color: '#64748b', cursor: 'pointer', fontSize: '0.88rem' }}>Xóa</button>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
-          <div className="card">
-            <h3 style={{ fontSize: '1.1rem', fontWeight: '700', marginBottom: '1.25rem' }}>Tóm tắt đơn hàng</h3>
-            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.75rem', fontSize: '0.92rem', color: '#475569' }}>
+          <div className="card cart-summary">
+            <h3>Tóm tắt đơn hàng</h3>
+            <div className="summary-row">
               <span>Tạm tính ({totalCartCount} sản phẩm)</span>
-              <span>{totalCartPrice.toLocaleString('vi-VN')} ₫</span>
+              <span>{formatPrice(totalCartPrice)}</span>
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px solid #e2e8f0', paddingTop: '1rem', marginBottom: '1.5rem', fontWeight: '800', fontSize: '1.1rem' }}>
+            <div className="summary-row is-total">
               <span>Tổng cộng</span>
-              <span style={{ color: '#1d4ed8' }}>{totalCartPrice.toLocaleString('vi-VN')} ₫</span>
+              <span>{formatPrice(totalCartPrice)}</span>
             </div>
-            <button onClick={onGoCheckout} className="btn btn-primary" style={{ width: '100%', padding: '0.75rem' }}>Tiến hành đặt hàng</button>
+            <p className="muted" style={{ fontSize: '0.8rem', marginBottom: '1rem' }}>Phí vận chuyển được tính ở bước đặt hàng.</p>
+
+            {hasProblem && (
+              <div className="notice-box">
+                Giỏ hàng có sản phẩm hết hàng hoặc vượt số lượng trong kho.
+                <button className="btn btn-outline btn-sm" onClick={onFixCart} style={{ marginTop: '0.6rem', width: '100%' }}>
+                  Tự điều chỉnh giỏ hàng
+                </button>
+              </div>
+            )}
+
+            <button onClick={onGoCheckout} disabled={hasProblem} className="btn btn-primary btn-lg" style={{ width: '100%' }}>
+              Tiến hành đặt hàng
+            </button>
           </div>
         </div>
       )}
@@ -670,6 +963,7 @@ function CheckoutView({
   cart,
   totalCartPrice,
   onOrderSuccess,
+  onStockError,
   onRequireLogin
 }) {
   const [form, setForm] = useState({
@@ -782,12 +1076,12 @@ function CheckoutView({
 
   const handleCalculateShipping = async () => {
     if (!form.shipping_address.trim()) {
-      alert('Vui lòng nhập địa chỉ giao hàng!');
+      notify('Vui lòng nhập địa chỉ giao hàng!');
       return;
     }
 
     if (!selectedLocation) {
-      alert('Vui lòng chọn địa chỉ trong danh sách gợi ý!');
+      notify('Vui lòng chọn địa chỉ trong danh sách gợi ý!');
       return;
     }
 
@@ -810,12 +1104,12 @@ function CheckoutView({
 
         setCalculatedAddress(form.shipping_address.trim());
 
-        alert('Tính phí vận chuyển thành công!');
+        notify('Tính phí vận chuyển thành công!');
       } else {
-        alert(res.data?.message || 'Không thể tính phí vận chuyển!');
+        notify(res.data?.message || 'Không thể tính phí vận chuyển!');
       }
     } catch (error) {
-      alert(
+      notify(
         error.response?.data?.message ||
         error.message ||
         'Không thể tính phí vận chuyển!'
@@ -833,12 +1127,12 @@ function CheckoutView({
     e.preventDefault();
 
     if (!currentUser) {
-      alert('Vui lòng đăng nhập trước khi đặt hàng!');
+      notify('Vui lòng đăng nhập trước khi đặt hàng!');
       return onRequireLogin();
     }
 
     if (!selectedLocation) {
-      alert('Vui lòng chọn địa chỉ giao hàng từ danh sách gợi ý!');
+      notify('Vui lòng chọn địa chỉ giao hàng từ danh sách gợi ý!');
       return;
     }
 
@@ -846,7 +1140,7 @@ function CheckoutView({
       !shippingInfo ||
       calculatedAddress !== form.shipping_address.trim()
     ) {
-      alert('Vui lòng tính phí vận chuyển trước khi đặt hàng!');
+      notify('Vui lòng tính phí vận chuyển trước khi đặt hàng!');
       return;
     }
 
@@ -877,15 +1171,19 @@ function CheckoutView({
             `\n\nCửa hàng sẽ xác nhận thanh toán sau khi nhận được tiền.`;
         }
 
-        alert(message);
+        notify(message, 'success');
         onOrderSuccess();
       }
     } catch (error) {
-      alert(
+      notify(
         error.response?.data?.message ||
         error.message ||
-        'Đặt hàng thất bại!'
+        'Đặt hàng thất bại!',
+        'error'
       );
+
+      // Hết hàng / thiếu hàng -> tải lại kho và quay về giỏ hàng để sửa
+      if (error.response?.data?.code === 'STOCK') onStockError();
     }
   };
 
@@ -1006,7 +1304,7 @@ function CheckoutView({
                   {loadingSuggestions && (
                     <div style={{
                       padding: '0.5rem',
-                      color: '#64748b',
+                      color: 'var(--muted)',
                       fontSize: '0.82rem'
                     }}>
                       Đang tìm địa chỉ...
@@ -1021,7 +1319,7 @@ function CheckoutView({
                       right: 0,
                       zIndex: 100,
                       background: '#fff',
-                      border: '1px solid #cbd5e1',
+                      border: '1px solid var(--line-strong)',
                       borderRadius: '8px',
                       marginTop: '4px',
                       maxHeight: '250px',
@@ -1031,7 +1329,7 @@ function CheckoutView({
                       {!loadingSuggestions && suggestions.length === 0 && (
                         <div style={{
                           padding: '0.8rem',
-                          color: '#64748b',
+                          color: 'var(--muted)',
                           fontSize: '0.85rem'
                         }}>
                           Không tìm thấy địa chỉ phù hợp.
@@ -1045,12 +1343,12 @@ function CheckoutView({
                           style={{
                             padding: '0.85rem',
                             cursor: 'pointer',
-                            borderBottom: '1px solid #f1f5f9',
+                            borderBottom: '1px solid var(--bg-soft)',
                             fontSize: '0.9rem',
-                            color: '#334155'
+                            color: 'var(--ink-2)'
                           }}
                           onMouseEnter={(e) => {
-                            e.currentTarget.style.background = '#eff6ff';
+                            e.currentTarget.style.background = 'var(--accent-soft)';
                           }}
                           onMouseLeave={(e) => {
                             e.currentTarget.style.background = '#fff';
@@ -1068,7 +1366,7 @@ function CheckoutView({
 
                 <div style={{
                   fontSize: '0.8rem',
-                  color: '#64748b',
+                  color: 'var(--muted)',
                   marginTop: '0.4rem'
                 }}>
                   Nhập ít nhất 3 ký tự và chọn địa chỉ trong danh sách gợi ý.
@@ -1100,9 +1398,9 @@ function CheckoutView({
                   <div style={{
                     marginTop: '0.75rem',
                     padding: '1rem',
-                    background: '#eff6ff',
+                    background: 'var(--accent-soft)',
                     borderRadius: '8px',
-                    color: '#1e40af'
+                    color: 'var(--accent-dark)'
                   }}>
                     <div>
                       Khoảng cách:{' '}
@@ -1161,12 +1459,12 @@ function CheckoutView({
                 gap: '0.75rem',
                 padding: '1rem',
                 border: form.payment_method === 'cod'
-                  ? '1px solid #2563eb'
-                  : '1px solid #bfdbfe',
+                  ? '1px solid var(--accent)'
+                  : '1px solid var(--accent-line)',
                 borderRadius: '8px',
                 cursor: 'pointer',
                 background: form.payment_method === 'cod'
-                  ? '#eff6ff'
+                  ? 'var(--accent-soft)'
                   : '#fff'
               }}>
                 <input
@@ -1184,7 +1482,7 @@ function CheckoutView({
 
                   <div style={{
                     fontSize: '0.82rem',
-                    color: '#64748b'
+                    color: 'var(--muted)'
                   }}>
                     Trả tiền khi nhận được hàng.
                   </div>
@@ -1197,12 +1495,12 @@ function CheckoutView({
                 gap: '0.75rem',
                 padding: '1rem',
                 border: form.payment_method === 'bank_transfer'
-                  ? '1px solid #2563eb'
-                  : '1px solid #bfdbfe',
+                  ? '1px solid var(--accent)'
+                  : '1px solid var(--accent-line)',
                 borderRadius: '8px',
                 cursor: 'pointer',
                 background: form.payment_method === 'bank_transfer'
-                  ? '#eff6ff'
+                  ? 'var(--accent-soft)'
                   : '#fff'
               }}>
                 <input
@@ -1220,7 +1518,7 @@ function CheckoutView({
 
                   <div style={{
                     fontSize: '0.82rem',
-                    color: '#64748b'
+                    color: 'var(--muted)'
                   }}>
                     Chuyển khoản qua ngân hàng Techcombank.
                   </div>
@@ -1237,15 +1535,15 @@ function CheckoutView({
               <div style={{
                 marginTop: '1rem',
                 padding: '1rem',
-                background: '#eff6ff',
-                border: '1px solid #bfdbfe',
+                background: 'var(--accent-soft)',
+                border: '1px solid var(--accent-line)',
                 borderRadius: '8px'
               }}>
                 <h4 style={{
                   fontSize: '1rem',
                   fontWeight: '700',
                   marginBottom: '1rem',
-                  color: '#1e40af'
+                  color: 'var(--accent-dark)'
                 }}>
                   Thông tin chuyển khoản ngân hàng
                 </h4>
@@ -1273,7 +1571,7 @@ function CheckoutView({
 
                       <strong style={{
                         fontSize: '1.1rem',
-                        color: '#1d4ed8'
+                        color: 'var(--accent)'
                       }}>
                         1907 2044 3610 10
                       </strong>
@@ -1288,7 +1586,7 @@ function CheckoutView({
 
                     <p style={{
                       fontSize: '0.82rem',
-                      color: '#475569',
+                      color: 'var(--text-2)',
                       marginTop: '1rem',
                       lineHeight: '1.5'
                     }}>
@@ -1313,7 +1611,7 @@ function CheckoutView({
                         margin: '0 auto',
                         borderRadius: '8px',
                         background: '#fff',
-                        border: '1px solid #e2e8f0',
+                        border: '1px solid var(--line)',
                         padding: '5px'
                       }}
                       onError={(e) => {
@@ -1323,7 +1621,7 @@ function CheckoutView({
 
                     <div style={{
                       fontSize: '0.8rem',
-                      color: '#64748b',
+                      color: 'var(--muted)',
                       marginTop: '0.5rem'
                     }}>
                       Quét mã QR bằng ứng dụng ngân hàng
@@ -1364,7 +1662,7 @@ function CheckoutView({
                   fontSize: '0.9rem'
                 }}
               >
-                <span style={{ color: '#334155' }}>
+                <span style={{ color: 'var(--ink-2)' }}>
                   {item.name} × {item.quantity}
                 </span>
 
@@ -1376,7 +1674,7 @@ function CheckoutView({
           </div>
 
           <div style={{
-            borderTop: '1px solid #e2e8f0',
+            borderTop: '1px solid var(--line)',
             paddingTop: '1rem',
             display: 'flex',
             flexDirection: 'column',
@@ -1410,7 +1708,7 @@ function CheckoutView({
             {shippingInfo && (
               <div style={{
                 fontSize: '0.82rem',
-                color: '#64748b'
+                color: 'var(--muted)'
               }}>
                 Khoảng cách: {shippingInfo.distance} km
               </div>
@@ -1419,14 +1717,14 @@ function CheckoutView({
             <div style={{
               display: 'flex',
               justifyContent: 'space-between',
-              borderTop: '1px solid #e2e8f0',
+              borderTop: '1px solid var(--line)',
               paddingTop: '1rem',
               fontWeight: '800',
               fontSize: '1.1rem'
             }}>
               <span>Tổng thanh toán</span>
 
-              <span style={{ color: '#1d4ed8' }}>
+              <span style={{ color: 'var(--accent)' }}>
                 {totalPayment.toLocaleString('vi-VN')}đ
               </span>
             </div>
@@ -1451,7 +1749,7 @@ function CheckoutView({
           {!shippingInfo && (
             <p style={{
               fontSize: '0.8rem',
-              color: '#64748b',
+              color: 'var(--muted)',
               marginTop: '0.75rem',
               textAlign: 'center'
             }}>
@@ -1498,14 +1796,14 @@ function AuthView({ onLoginSuccess }) {
       });
 
       if (res.data?.success) {
-        alert('Đăng nhập Google thành công!');
+        notify('Đăng nhập Google thành công!');
         onLoginSuccess(res.data.user);
       } else {
-        alert(res.data?.message || 'Đăng nhập Google thất bại!');
+        notify(res.data?.message || 'Đăng nhập Google thất bại!');
       }
     } catch (err) {
       console.error('GOOGLE LOGIN ERROR:', err);
-      alert(
+      notify(
         err.response?.data?.message ||
         'Không thể đăng nhập bằng Google!'
       );
@@ -1592,13 +1890,13 @@ function AuthView({ onLoginSuccess }) {
       const res = await API.post('/api/auth/login', loginForm);
 
       if (res.data?.success) {
-        alert('Đăng nhập thành công!');
+        notify('Đăng nhập thành công!');
         onLoginSuccess(res.data.user);
       } else {
-        alert(res.data?.message || 'Đăng nhập thất bại!');
+        notify(res.data?.message || 'Đăng nhập thất bại!');
       }
     } catch (err) {
-      alert(err.response?.data?.message || 'Đăng nhập thất bại!');
+      notify(err.response?.data?.message || 'Đăng nhập thất bại!');
     } finally {
       setLoading(false);
     }
@@ -1611,12 +1909,12 @@ function AuthView({ onLoginSuccess }) {
     e.preventDefault();
 
     if (!regForm.full_name.trim() || !regForm.email.trim() || !regForm.password) {
-      alert('Vui lòng nhập đầy đủ họ tên, email và mật khẩu!');
+      notify('Vui lòng nhập đầy đủ họ tên, email và mật khẩu!');
       return;
     }
 
     if (regForm.password.length < 8) {
-      alert('Mật khẩu phải có ít nhất 8 ký tự!');
+      notify('Mật khẩu phải có ít nhất 8 ký tự!');
       return;
     }
 
@@ -1631,15 +1929,15 @@ function AuthView({ onLoginSuccess }) {
       });
 
       if (res.data?.success) {
-        alert('Đăng ký tài khoản thành công!');
+        notify('Đăng ký tài khoản thành công!');
 
         // Tự động đăng nhập sau khi đăng ký
         onLoginSuccess(res.data.user);
       } else {
-        alert(res.data?.message || 'Đăng ký thất bại!');
+        notify(res.data?.message || 'Đăng ký thất bại!');
       }
     } catch (err) {
-      alert(err.response?.data?.message || 'Đăng ký thất bại!');
+      notify(err.response?.data?.message || 'Đăng ký thất bại!');
     } finally {
       setLoading(false);
     }
@@ -1664,7 +1962,7 @@ function AuthView({ onLoginSuccess }) {
   const primaryButton = {
     width: '100%',
     padding: '0.85rem',
-    background: '#1e3a8a',
+    background: 'var(--accent)',
     color: '#fff',
     border: 'none',
     borderRadius: '7px',
@@ -1689,13 +1987,13 @@ function AuthView({ onLoginSuccess }) {
           <h1 style={{
             fontSize: '1.7rem',
             fontWeight: '800',
-            color: '#1e3a8a',
+            color: 'var(--accent)',
             marginBottom: '0.5rem'
           }}>
             Nhà 2 Đứa
           </h1>
 
-          <p style={{ color: '#64748b', fontSize: '0.9rem' }}>
+          <p style={{ color: 'var(--muted)', fontSize: '0.9rem' }}>
             Nội thất cho không gian sống của bạn
           </p>
         </div>
@@ -1765,7 +2063,7 @@ function AuthView({ onLoginSuccess }) {
               textAlign: 'center'
             }}>
               <p style={{
-                color: '#64748b',
+                color: 'var(--muted)',
                 fontSize: '0.9rem',
                 marginBottom: '0.8rem'
               }}>
@@ -1783,14 +2081,14 @@ function AuthView({ onLoginSuccess }) {
             <p style={{
               textAlign: 'center',
               marginTop: '1.5rem',
-              color: '#64748b'
+              color: 'var(--muted)'
             }}>
               Chưa có tài khoản?{' '}
 
               <span
                 onClick={() => switchMode('register')}
                 style={{
-                  color: '#1d4ed8',
+                  color: 'var(--accent)',
                   fontWeight: '700',
                   cursor: 'pointer'
                 }}
@@ -1815,7 +2113,7 @@ function AuthView({ onLoginSuccess }) {
 
             <p style={{
               textAlign: 'center',
-              color: '#64748b',
+              color: 'var(--muted)',
               fontSize: '0.88rem',
               marginBottom: '1.5rem'
             }}>
@@ -1905,14 +2203,14 @@ function AuthView({ onLoginSuccess }) {
             <p style={{
               textAlign: 'center',
               marginTop: '1.5rem',
-              color: '#64748b'
+              color: 'var(--muted)'
             }}>
               Đã có tài khoản?{' '}
 
               <span
                 onClick={() => switchMode('login')}
                 style={{
-                  color: '#1d4ed8',
+                  color: 'var(--accent)',
                   fontWeight: '700',
                   cursor: 'pointer'
                 }}
@@ -1932,11 +2230,14 @@ function AuthView({ onLoginSuccess }) {
    7. ĐƠN HÀNG CỦA TÔI (CHỈ HIỂN THỊ ĐÚNG ĐƠN CỦA USER ĐANG ĐĂNG NHẬP)
 ============================================================================ */
 
-function MyOrdersView({ currentUser, onRequireLogin }) {
+function MyOrdersView({ currentUser, onRequireLogin, onOrdersChanged }) {
   const [orders, setOrders] = useState([]);
   const [filterStatus, setFilterStatus] = useState('all');
 
-  useEffect(() => {
+  const [confirmId, setConfirmId] = useState(null); // đơn đang hỏi "chắc chắn hủy?"
+  const [busyId, setBusyId] = useState(null);           // đơn đang gửi yêu cầu hủy
+
+  const loadOrders = () => {
     if (!currentUser) return;
 
     API.get(`/api/orders?user_id=${currentUser.id}`).then((res) => {
@@ -1947,7 +2248,30 @@ function MyOrdersView({ currentUser, onRequireLogin }) {
         setOrders(myOrders);
       }
     });
+  };
+
+  useEffect(() => {
+    loadOrders();
   }, [currentUser]);
+
+  const handleCancel = async (order) => {
+    try {
+      setBusyId(order.id);
+
+      const res = await API.put(`/api/orders/${order.id}/cancel`, {
+        user_id: currentUser.id
+      });
+
+      notify(res.data?.message || 'Đã hủy đơn hàng!', 'success');
+      setConfirmId(null);
+      onOrdersChanged(); // kho đã được trả lại nên tải lại sản phẩm
+    } catch (error) {
+      notify(error.response?.data?.message || 'Hủy đơn hàng thất bại!', 'error');
+    } finally {
+      setBusyId(null);
+      loadOrders(); // trạng thái đơn có thể đã đổi (vd: shop vừa xác nhận)
+    }
+  };
 
   if (!currentUser) {
     return (
@@ -2003,7 +2327,7 @@ function MyOrdersView({ currentUser, onRequireLogin }) {
       </div>
 
       {filtered.length === 0 ? (
-        <div className="card" style={{ textAlign: 'center', color: '#64748b', padding: '3rem' }}>
+        <div className="card" style={{ textAlign: 'center', color: 'var(--muted)', padding: '3rem' }}>
           Không có đơn hàng nào ở trạng thái này.
         </div>
       ) : (
@@ -2021,13 +2345,13 @@ function MyOrdersView({ currentUser, onRequireLogin }) {
                 display: 'flex',
                 justifyContent: 'space-between',
                 alignItems: 'center',
-                borderBottom: '1px solid #f1f5f9',
+                borderBottom: '1px solid var(--bg-soft)',
                 paddingBottom: '0.85rem',
                 marginBottom: '1rem'
               }}>
                 <div>
                   <strong style={{ fontSize: '1rem' }}>{o.order_code}</strong>
-                  <div style={{ fontSize: '0.8rem', color: '#64748b' }}>
+                  <div style={{ fontSize: '0.8rem', color: 'var(--muted)' }}>
                     Đặt ngày {new Date(o.created_at).toLocaleDateString('vi-VN')}
                   </div>
                 </div>
@@ -2048,8 +2372,8 @@ function MyOrdersView({ currentUser, onRequireLogin }) {
                 <div style={{
                   padding: '1rem',
                   marginBottom: '1rem',
-                  background: '#eff6ff',
-                  border: '1px solid #bfdbfe',
+                  background: 'var(--accent-soft)',
+                  border: '1px solid var(--accent-line)',
                   borderRadius: '8px'
                 }}>
                   <strong>Thông tin chuyển khoản Techcombank</strong>
@@ -2071,7 +2395,7 @@ function MyOrdersView({ currentUser, onRequireLogin }) {
                   </p>
 
                   <p style={{
-                    color: '#1d4ed8',
+                    color: 'var(--accent)',
                     fontSize: '0.85rem',
                     marginTop: '0.5rem'
                   }}>
@@ -2088,7 +2412,7 @@ function MyOrdersView({ currentUser, onRequireLogin }) {
                     display: 'flex',
                     justifyContent: 'space-between',
                     padding: '0.5rem 0',
-                    borderBottom: '1px solid #f8fafc'
+                    borderBottom: '1px solid var(--bg)'
                   }}
                 >
                   <div>
@@ -2096,7 +2420,7 @@ function MyOrdersView({ currentUser, onRequireLogin }) {
                       {it.product_name}
                     </div>
 
-                    <div style={{ fontSize: '0.82rem', color: '#64748b' }}>
+                    <div style={{ fontSize: '0.82rem', color: 'var(--muted)' }}>
                       Số lượng: {it.quantity}
                     </div>
                   </div>
@@ -2114,9 +2438,9 @@ function MyOrdersView({ currentUser, onRequireLogin }) {
                 alignItems: 'flex-end',
                 marginTop: '1rem',
                 paddingTop: '0.75rem',
-                borderTop: '1px solid #e2e8f0',
+                borderTop: '1px solid var(--line)',
                 fontSize: '0.85rem',
-                color: '#475569'
+                color: 'var(--text-2)'
               }}>
                 <div>
                   <div>
@@ -2134,12 +2458,35 @@ function MyOrdersView({ currentUser, onRequireLogin }) {
                   <div style={{
                     fontSize: '1.15rem',
                     fontWeight: '800',
-                    color: '#1d4ed8'
+                    color: 'var(--accent)'
                   }}>
                     {Number(o.total_amount).toLocaleString('vi-VN')} ₫
                   </div>
                 </div>
               </div>
+
+              {/* Hủy đơn: chỉ cho khi đơn còn "Chờ xác nhận" và chưa thanh toán */}
+              {o.status === 'pending' && o.payment_status !== 'paid' && (
+                <div className="order-cancel">
+                  {confirmId === o.id ? (
+                    <>
+                      <span>Bạn chắc chắn muốn hủy đơn <strong>{o.order_code}</strong>?</span>
+                      <button className="btn btn-danger" disabled={busyId === o.id} onClick={() => handleCancel(o)}>
+                        {busyId === o.id ? 'Đang hủy...' : 'Đồng ý hủy'}
+                      </button>
+                      <button className="btn btn-outline btn-sm" onClick={() => setConfirmId(null)}>Giữ lại</button>
+                    </>
+                  ) : (
+                    <button className="btn btn-outline btn-sm" onClick={() => setConfirmId(o.id)}>Hủy đơn hàng</button>
+                  )}
+                </div>
+              )}
+
+              {(o.status === 'confirmed' || o.status === 'shipping') && (
+                <div className="order-hint">
+                  Đơn đã được cửa hàng xác nhận nên không thể tự hủy. Cần hỗ trợ vui lòng gọi 0901 234 567.
+                </div>
+              )}
 
             </div>
           );
@@ -2158,8 +2505,8 @@ function ProfileView({ currentUser, onUpdateUser, onGoOrders, onLogout }) {
     e.preventDefault();
     try {
       const res = await API.put(`/api/auth/profile/${currentUser.id}`, { full_name: fullName, phone });
-      if (res.data?.success) { onUpdateUser({ full_name: fullName, phone }); alert('Đã lưu thay đổi hồ sơ!'); }
-    } catch (err) { alert(err.response?.data?.message || err.message); }
+      if (res.data?.success) { onUpdateUser({ full_name: fullName, phone }); notify('Đã lưu thay đổi hồ sơ!'); }
+    } catch (err) { notify(err.response?.data?.message || err.message); }
   };
 
   return (
@@ -2167,19 +2514,19 @@ function ProfileView({ currentUser, onUpdateUser, onGoOrders, onLogout }) {
       <h1 style={{ fontSize: '1.6rem', fontWeight: '800', marginBottom: '1.5rem' }}>Thông tin tài khoản</h1>
       <div style={{ display: 'grid', gridTemplateColumns: '260px 1fr', gap: '1.5rem', alignItems: 'start' }}>
         <div className="card" style={{ padding: '1.25rem' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', paddingBottom: '1rem', borderBottom: '1px solid #f1f5f9', marginBottom: '1rem' }}>
-            <div style={{ width: '42px', height: '42px', borderRadius: '50%', background: '#dbeafe', color: '#1d4ed8', fontWeight: '800', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', paddingBottom: '1rem', borderBottom: '1px solid var(--bg-soft)', marginBottom: '1rem' }}>
+            <div style={{ width: '42px', height: '42px', borderRadius: '50%', background: '#dbeafe', color: 'var(--accent)', fontWeight: '800', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
               {(currentUser?.full_name || 'U').charAt(0).toUpperCase()}
             </div>
             <div style={{ overflow: 'hidden' }}>
               <div style={{ fontWeight: '700', fontSize: '0.92rem' }}>{currentUser?.full_name}</div>
-              <div style={{ fontSize: '0.78rem', color: '#64748b', textOverflow: 'ellipsis', overflow: 'hidden' }}>{currentUser?.email}</div>
+              <div style={{ fontSize: '0.78rem', color: 'var(--muted)', textOverflow: 'ellipsis', overflow: 'hidden' }}>{currentUser?.email}</div>
             </div>
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
-            <button className="btn btn-sm" style={{ justifyContent: 'flex-start', background: '#eff6ff', color: '#1d4ed8', fontWeight: '600' }}>&#128100; Thông tin tài khoản</button>
-            <button onClick={onGoOrders} className="btn btn-sm" style={{ justifyContent: 'flex-start', background: 'transparent', color: '#334155' }}>&#128230; Đơn hàng của tôi</button>
+            <button className="btn btn-sm" style={{ justifyContent: 'flex-start', background: 'var(--accent-soft)', color: 'var(--accent)', fontWeight: '600' }}>&#128100; Thông tin tài khoản</button>
+            <button onClick={onGoOrders} className="btn btn-sm" style={{ justifyContent: 'flex-start', background: 'transparent', color: 'var(--ink-2)' }}>&#128230; Đơn hàng của tôi</button>
             <button onClick={onLogout} className="btn btn-sm" style={{ justifyContent: 'flex-start', background: 'transparent', color: '#dc2626' }}>&#10162; Đăng xuất</button>
           </div>
         </div>
@@ -2188,7 +2535,7 @@ function ProfileView({ currentUser, onUpdateUser, onGoOrders, onLogout }) {
           <h3 style={{ fontSize: '1.1rem', fontWeight: '700', marginBottom: '1.25rem' }}>Hồ sơ của bạn</h3>
           <form onSubmit={handleSave} style={{ display: 'flex', flexDirection: 'column', gap: '1rem', maxWidth: '480px' }}>
             <div className="form-group"><label className="form-label">Họ tên *</label><input required value={fullName} onChange={(e) => setFullName(e.target.value)} className="form-control" /></div>
-            <div className="form-group"><label className="form-label">Email đăng nhập</label><input disabled value={currentUser?.email || ''} className="form-control" /><span style={{ fontSize: '0.78rem', color: '#64748b' }}>Email dùng để đăng nhập nên không thể thay đổi.</span></div>
+            <div className="form-group"><label className="form-label">Email đăng nhập</label><input disabled value={currentUser?.email || ''} className="form-control" /><span style={{ fontSize: '0.78rem', color: 'var(--muted)' }}>Email dùng để đăng nhập nên không thể thay đổi.</span></div>
             <div className="form-group"><label className="form-label">Số điện thoại</label><input value={phone} onChange={(e) => setPhone(e.target.value)} className="form-control" /></div>
             <div style={{ display: 'flex', gap: '0.75rem', marginTop: '0.5rem' }}>
               <button type="submit" className="btn btn-primary">Lưu thay đổi</button>
