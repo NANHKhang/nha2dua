@@ -589,7 +589,7 @@ export default function UserLayout({ currentUser, onLoginSuccess, onUpdateUser, 
         </div>
 
         <div className="footer-bottom">
-          © 2026 Nhà 2 Đứa — Thanh toán khi nhận hàng (COD) hoặc chuyển khoản
+          © 2026 Nhà 2 Đứa
         </div>
       </footer>
     </div>
@@ -1131,6 +1131,11 @@ function CheckoutView({
       return onRequireLogin();
     }
 
+    if (!sdtHopLe(form.receiver_phone)) {
+      notify('Số điện thoại không hợp lệ! Vui lòng nhập 10 số, bắt đầu bằng 03, 05, 07, 08 hoặc 09.', 'error');
+      return;
+    }
+
     if (!selectedLocation) {
       notify('Vui lòng chọn địa chỉ giao hàng từ danh sách gợi ý!');
       return;
@@ -1148,6 +1153,7 @@ function CheckoutView({
       const res = await API.post('/api/orders', {
         user_id: currentUser.id,
         ...form,
+        receiver_phone: chuanHoaSDT(form.receiver_phone),
         shipping_address: form.shipping_address.trim(),
         shipping_lat: selectedLocation.lat,
         shipping_lon: selectedLocation.lon,
@@ -1260,11 +1266,14 @@ function CheckoutView({
 
                 <input
                   required
-                  placeholder="Nhập số điện thoại"
+                  type="tel"
+                  inputMode="numeric"
+                  maxLength={12}
+                  placeholder="Nhập số điện thoại (VD: 0901234567)"
                   value={form.receiver_phone}
                   onChange={(e) => setForm({
                     ...form,
-                    receiver_phone: e.target.value
+                    receiver_phone: e.target.value.replace(/[^\d+]/g, '')
                   })}
                   className="form-control"
                 />
@@ -1913,6 +1922,11 @@ function AuthView({ onLoginSuccess }) {
       return;
     }
 
+    if (regForm.phone.trim() && !sdtHopLe(regForm.phone)) {
+      notify('Số điện thoại không hợp lệ! Vui lòng nhập 10 số, bắt đầu bằng 03, 05, 07, 08 hoặc 09.');
+      return;
+    }
+
     if (regForm.password.length < 8) {
       notify('Mật khẩu phải có ít nhất 8 ký tự!');
       return;
@@ -1924,7 +1938,7 @@ function AuthView({ onLoginSuccess }) {
       const res = await API.post('/api/auth/register', {
         full_name: regForm.full_name.trim(),
         email: regForm.email.trim().toLowerCase(),
-        phone: regForm.phone.trim(),
+        phone: chuanHoaSDT(regForm.phone),
         password: regForm.password
       });
 
@@ -2497,14 +2511,26 @@ function MyOrdersView({ currentUser, onRequireLogin, onOrdersChanged }) {
 }
 
 
+// [RÀNG BUỘC SĐT] SĐT Việt Nam: 10 số, bắt đầu 03/05/07/08/09 (hoặc +84)
+function chuanHoaSDT(phone) {
+  return String(phone || '').replace(/[\s.\-()]/g, '');
+}
+function sdtHopLe(phone) {
+  return /^(0|\+84)(3|5|7|8|9)\d{8}$/.test(chuanHoaSDT(phone));
+}
+
 function ProfileView({ currentUser, onUpdateUser, onGoOrders, onLogout }) {
   const [fullName, setFullName] = useState(currentUser?.full_name || '');
   const [phone, setPhone] = useState(currentUser?.phone || '');
 
   const handleSave = async (e) => {
     e.preventDefault();
+    if (phone.trim() && !sdtHopLe(phone)) {
+      notify('Số điện thoại không hợp lệ! Vui lòng nhập 10 số, bắt đầu bằng 03, 05, 07, 08 hoặc 09.', 'error');
+      return;
+    }
     try {
-      const res = await API.put(`/api/auth/profile/${currentUser.id}`, { full_name: fullName, phone });
+      const res = await API.put(`/api/auth/profile/${currentUser.id}`, { full_name: fullName, phone: chuanHoaSDT(phone) });
       if (res.data?.success) { onUpdateUser({ full_name: fullName, phone }); notify('Đã lưu thay đổi hồ sơ!'); }
     } catch (err) { notify(err.response?.data?.message || err.message); }
   };

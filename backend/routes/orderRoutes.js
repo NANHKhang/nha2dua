@@ -1,4 +1,3 @@
-
 const express = require('express');
 const router = express.Router();
 
@@ -63,6 +62,14 @@ router.get('/address-suggestions', async (req, res) => {
 });
 
 const db = require('../config/db');
+
+// [RÀNG BUỘC SĐT] SĐT Việt Nam: 10 số, bắt đầu 03/05/07/08/09 (hoặc +84)
+function chuanHoaSDT(phone) {
+  return String(phone || '').replace(/[\s.\-()]/g, '');
+}
+function sdtHopLe(phone) {
+  return /^(0|\+84)(3|5|7|8|9)\d{8}$/.test(chuanHoaSDT(phone));
+}
 
 // ========================================
 // CẤU HÌNH OPENSTREETMAP
@@ -389,6 +396,13 @@ router.post('/', async (req, res) => {
     });
   }
 
+  if (!sdtHopLe(receiver_phone)) {
+    return res.status(400).json({
+      success: false,
+      message: 'Số điện thoại không hợp lệ! Vui lòng nhập 10 số, bắt đầu bằng 03, 05, 07, 08 hoặc 09.'
+    });
+  }
+
   // KIỂM TRA TỌA ĐỘ ĐỊA CHỈ
   if (shipping_lat === undefined || shipping_lon === undefined) {
     return res.status(400).json({
@@ -487,7 +501,7 @@ router.post('/', async (req, res) => {
         totalAmount,
         shippingFee,
         receiver_name,
-        receiver_phone,
+        chuanHoaSDT(receiver_phone),
         shipping_address,
         note || null
       ]
@@ -661,6 +675,74 @@ router.put('/:id/status', async (req, res) => {
     });
   } finally {
     conn.release();
+  }
+});
+
+// ========================================
+// 7. ADMIN XÓA ĐƠN HÀNG
+// ========================================
+
+router.delete('/:id', async (req, res) => {
+  const conn = await db.getConnection();
+
+  try {
+    await conn.beginTransaction();
+
+    const [rows] = await conn.query(
+      'SELECT status FROM orders WHERE id = ? FOR UPDATE',
+      [req.params.id]
+    );
+    const order = rows[0];
+
+    if (!order) {
+      throw loiNguoiDung('Không tìm thấy đơn hàng!', 404);
+    }
+
+    // Đơn chưa hủy thì trả hàng về kho trước khi xóa
+    if (order.status !== 'cancelled') {
+      await traLaiTonKho(conn, req.params.id);
+    }
+
+    await conn.query('DELETE FROM order_items WHERE order_id = ?', [req.params.id]);
+    await conn.query('DELETE FROM orders WHERE id = ?', [req.params.id]);
+
+    await conn.commit();
+
+    res.json({ success: true, message: 'Đã xóa đơn hàng!' });
+
+  } catch (error) {
+    await conn.rollback();
+
+    res.status(error.status || 500).json({
+      success: false,
+      message: error.message
+    });
+  } finally {
+    conn.release();
+  }
+});
+
+// ========================================
+// 8. ADMIN LƯU GHI CHÚ NỘI BỘ (cần cột admin_note trong bảng orders)
+// ========================================
+
+router.put('/:id/admin-note', async (req, res) => {
+  const { admin_note } = req.body;
+
+  try {
+    const [result] = await db.query(
+      'UPDATE orders SET admin_note = ? WHERE id = ?',
+      [admin_note || null, req.params.id]
+    );
+
+    if (result.affectedRows === 0) {
+      return res.status(404).json({ success: false, message: 'Không tìm thấy đơn hàng!' });
+    }
+
+    res.json({ success: true, message: 'Đã lưu ghi chú!' });
+
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
   }
 });
 

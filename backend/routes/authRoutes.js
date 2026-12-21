@@ -1,4 +1,3 @@
-
 const express = require('express');
 const router = express.Router();
 const db = require('../config/db');
@@ -31,7 +30,14 @@ router.post('/register', async (req, res) => {
 
   const cleanEmail = email.trim().toLowerCase();
   const cleanName = full_name.trim();
-  const cleanPhone = phone ? phone.trim() : null;
+  const cleanPhone = phone ? phone.replace(/[\s.\-()]/g, '') : null;
+
+  if (cleanPhone && !/^(0|\+84)(3|5|7|8|9)\d{8}$/.test(cleanPhone)) {
+    return res.status(400).json({
+      success: false,
+      message: 'Số điện thoại không hợp lệ! Vui lòng nhập 10 số, bắt đầu bằng 03, 05, 07, 08 hoặc 09.'
+    });
+  }
 
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
     return res.status(400).json({
@@ -359,12 +365,21 @@ router.put('/profile/:id', async (req, res) => {
     });
   }
 
+  const cleanPhone = phone ? String(phone).replace(/[\s.\-()]/g, '') : null;
+
+  if (cleanPhone && !/^(0|\+84)(3|5|7|8|9)\d{8}$/.test(cleanPhone)) {
+    return res.status(400).json({
+      success: false,
+      message: 'Số điện thoại không hợp lệ! Vui lòng nhập 10 số, bắt đầu bằng 03, 05, 07, 08 hoặc 09.'
+    });
+  }
+
   try {
     await db.query(
       'UPDATE users SET full_name = ?, phone = ? WHERE id = ?',
       [
         full_name.trim(),
-        phone ? phone.trim() : null,
+        cleanPhone,
         req.params.id
       ]
     );
